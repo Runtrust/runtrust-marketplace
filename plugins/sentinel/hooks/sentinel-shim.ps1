@@ -3,14 +3,25 @@ param(
   [string]$SentinelHome,
   [string]$HookExe,
   # TEST-ONLY: never passed by CC's hooks.json command line; forces the scrub fail-open path for the Pester fail-open test.
-  [switch]$SelfTestScrubThrow
+  [switch]$SelfTestScrubThrow,
+  # TEST-ONLY: lowers the delegation window (never raises it past $DelegateWindowMaxMs).
+  [int]$DelegateTimeoutMs = 0
 )
-# Freeze-proof PreToolUse shim. EVERY path emits a populated wire: a real hook
-# decision is relayed exactly (byte-for-byte + single trailing LF); every other
-# path (pre-setup, timeout, empty stdout, exception) emits a populated allow via
-# Write-AllowWire — never empty stdout (an empty/bare wire hangs CC's model
-# loop), and the shim never originates a deny. Delegation is time-boxed (each
-# phase bounded at $timeoutMs). See Sentinel-AI:docs/system/cc-plugin.md.
+# Freeze-proof, fail-closed PreToolUse shim. EVERY path emits exactly one populated wire
+# line — never empty stdout (an empty/bare wire hangs CC's model loop) — and every phase is
+# bounded. See Sentinel-AI:docs/system/cc-plugin.md.
+#
+# The decision is the connector's own or a deny (Sentinel-AI documentation model ES step 4,
+# decisions 167 (3) and 180):
+#   - PRE-ACTIVATION (Get-SentinelActivation: nothing installed) -> the populated "not
+#     configured" allow, as before setup.
+#   - ACTIVATED or INDETERMINATE -> the hook decides, or the shim DENIES: a missing
+#     configuration or hook executable, a stdin read timeout or error, a delegation
+#     timeout, empty stdout, an exception, and any stdout that is not a recognized,
+#     well-formed PreToolUse decision ($DecisionPattern) — each a populated deny inside the
+#     bounded window, spooled as a `hook-fail-closed` audit row (bounded write) where the
+#     Sentinel home exists. A recognized DENY/ASK is relayed exactly (+ one LF); a
+#     recognized ALLOW carries the continuation directive.
 $ErrorActionPreference = 'Continue'   # hook logs to stderr; must not abort the relay
 
 # FIX 1: Force UTF-8 (no BOM) for the relay round-trip. Decoding of the hook's
@@ -24,8 +35,17 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8NoBom
 $OutputEncoding = $utf8NoBom
 
+# The delegation window: above the hook's own end-to-end deadline (9 s,
+# packages/cc-hook/src/entry.ts HOOK_DEADLINE_MS) plus a cold process start, so the hook's
+# attributed deny lands inside it. -DelegateTimeoutMs may only LOWER it (tests).
+$DelegateWindowMaxMs = 12000
+$windowMs = $DelegateWindowMaxMs
+if ($DelegateTimeoutMs -ge 1 -and $DelegateTimeoutMs -lt $DelegateWindowMaxMs) { $windowMs = $DelegateTimeoutMs }
+
+$homeResolved = $true
 if (-not $SentinelHome -or $SentinelHome -eq '') {
   $base = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($env:HOME) { $env:HOME } else { $HOME }
+  if (-not $base) { $base = [System.IO.Path]::GetTempPath(); $homeResolved = $false }
   $SentinelHome = Join-Path $base '.sentinel'
 }
 if (-not $HookExe -or $HookExe -eq '') {
@@ -50,11 +70,150 @@ function Write-ShimDiag([string]$reason) {
   } catch { }   # diagnostics are best-effort; never break the hook
 }
 
+function Write-ShimActivation([string]$reason) {
+  # Its OWN event name: Get-SentinelStatus flags the connector degraded on any
+  # `shim-delegate-failed` line, and a first-use activation is not a delegation failure.
+  try {
+    $logDir = Join-Path $SentinelHome 'logs'
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force $logDir | Out-Null }
+    $line = (@{ ts = (Get-Date).ToUniversalTime().ToString('o'); event = 'shim-activation'; reason = $reason } | ConvertTo-Json -Compress)
+    [System.IO.File]::AppendAllText((Join-Path $logDir 'sentinel-shim.ndjson'), $line + "`n", (New-Object System.Text.UTF8Encoding($false)))
+  } catch { }   # diagnostics are best-effort; never break the hook
+}
+
 function Write-AllowWire([string]$context) {
   # Populated allow wire (never an empty/bare wire that hangs CC's loop). ASCII context.
   $obj = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'allow'; additionalContext = $context } }
   [Console]::Out.Write((ConvertTo-Json $obj -Compress -Depth 5))
   [Console]::Out.Write("`n")
+}
+
+function Write-DenyWire([string]$reason) {
+  # Populated deny wire, like the hook's own deny (reason, terminal-block systemMessage,
+  # mirrored additionalContext) so Claude Code's loop never hangs. ASCII reason.
+  $obj = [ordered]@{
+    hookSpecificOutput = [ordered]@{
+      hookEventName = 'PreToolUse'
+      permissionDecision = 'deny'
+      permissionDecisionReason = $reason
+      additionalContext = "Sentinel denied this call (terminal block - do not retry with variations). Tell the user it was blocked and why, then keep going. This notice is informational, not a stopping point. Reason: $reason."
+    }
+    systemMessage = "<system-reminder>Sentinel policy denied this call - a TERMINAL POLICY BLOCK, not a permission prompt and not a stopping point. Do not retry this operation with variations; every retry is denied. Tell the user this call was blocked and state the reason, then continue with the rest of your task. Reason: $reason.</system-reminder>"
+  }
+  [Console]::Out.Write((ConvertTo-Json $obj -Compress -Depth 5))
+  [Console]::Out.Write("`n")
+  [Console]::Out.Flush()
+}
+
+# --- the activation predicate (packages/cc-hook/src/activation.ts) ------------
+# The ACTIVATION ARTIFACTS are config.json and the installed hook executable. Each is
+# probed without following a link (GetAttributes reads a link's own attributes): present
+# (it exists, a dangling link included), absent (not found, and its nearest existing
+# ancestor is a directory), or unknown (cannot be classified).
+#   PRE-ACTIVATION  every artifact absent                    -> the "not configured" allow
+#   ACTIVATED       any artifact present                     -> the hook decides, or a deny
+#   INDETERMINATE   home unresolved, or any artifact unknown -> a deny
+function Get-ArtifactProbe([string]$path) {
+  try { [void][System.IO.File]::GetAttributes($path); return 'present' }
+  catch [System.IO.FileNotFoundException] { }
+  catch [System.IO.DirectoryNotFoundException] { }
+  catch { return 'unknown' }
+  try {
+    $parent = [System.IO.Path]::GetDirectoryName($path)
+    for ($i = 0; $i -lt 64 -and $parent; $i++) {
+      try {
+        $attr = [System.IO.File]::GetAttributes($parent)
+        if (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) { return 'absent' } else { return 'unknown' }
+      }
+      catch [System.IO.FileNotFoundException] { }
+      catch [System.IO.DirectoryNotFoundException] { }
+      catch { return 'unknown' }
+      $parent = [System.IO.Path]::GetDirectoryName($parent)
+    }
+  } catch { }
+  return 'unknown'
+}
+
+function Get-SentinelActivation {
+  if (-not $homeResolved) { return @{ State = 'indeterminate'; Detail = 'home-unresolved' } }
+  $c = Get-ArtifactProbe $config
+  $h = Get-ArtifactProbe $HookExe
+  if ($c -eq 'unknown' -or $h -eq 'unknown') { return @{ State = 'indeterminate'; Detail = 'artifact-unreadable' } }
+  if ($c -eq 'absent' -and $h -eq 'absent') { return @{ State = 'pre-activation'; Detail = 'not-installed' } }
+  if ($c -eq 'absent') { return @{ State = 'activated'; Detail = 'configuration-missing' } }
+  if ($h -eq 'absent') { return @{ State = 'activated'; Detail = 'connector-executable-missing' } }
+  return @{ State = 'activated'; Detail = 'configured' }
+}
+
+# A JSON string value taken from JSON text only when it is a short closed token — never a
+# guess: anything else is $null (the caller then names the value unknown or synthetic).
+function Get-JsonToken([string]$text, [string]$key) {
+  if (-not $text) { return $null }
+  $m = [regex]::Match($text, '"' + $key + '"\s*:\s*"([A-Za-z0-9._:-]{1,128})"')
+  if ($m.Success) { return $m.Groups[1].Value }
+  return $null
+}
+
+# Append one `hook-fail-closed` audit row to the hook spool (the daemon drains it), in the
+# envelope the hook and daemon writers use. Bounded: an async write awaited at most 1 s, so
+# a hung filesystem never holds the deny. Only where the Sentinel home exists (an audit
+# path); never creates it. The tenant is the config's, unless the caller names one (a
+# managed device's deny names managed.json's tenant or 'unknown', never the config's).
+function Add-ShimSpoolRow([string]$reason, [string]$envelopeText, [string]$tenantOverride = '') {
+  try {
+    if (-not $homeResolved -or -not [System.IO.Directory]::Exists($SentinelHome)) { return }
+    $spoolDir = Join-Path $SentinelHome 'spool'
+    if (-not [System.IO.Directory]::Exists($spoolDir)) { [void][System.IO.Directory]::CreateDirectory($spoolDir) }
+    $id = 'shim-' + [guid]::NewGuid().ToString('N')
+    $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    if ($tenantOverride) {
+      $tenant = $tenantOverride
+    } else {
+      $cfgText = $null
+      try { if ((New-Object System.IO.FileInfo($config)).Length -le 65536) { $cfgText = [System.IO.File]::ReadAllText($config) } } catch { }
+      $tenant = Get-JsonToken $cfgText 'tenantId'; if (-not $tenant) { $tenant = 'unknown' }
+    }
+    $tool = Get-JsonToken $envelopeText 'tool_name'; if (-not $tool) { $tool = 'unknown' }
+    $toolUse = Get-JsonToken $envelopeText 'tool_use_id'
+    $req = if ($toolUse) { $toolUse } else { 'synthetic-no-tool-use-id-' + $id }
+    $row = [ordered]@{
+      tenantId = $tenant; actionId = $id; requestId = $req; decidedAt = $ts
+      kind = 'tool'; verb = $tool; uri = "tool://unknown/$tool"; decision = 'block'; reason = $reason
+      policyVersion = '-'; ruleId = $null; cacheHit = $false; cacheSource = $null; sessionDegraded = $true
+      policyLayer = 'default'; kernelVersion = ''; kernelRuleId = $null; overrideRuleId = $null; effectivePolicyHash = ''
+      decisionKind = 'hook-fail-closed'; originalDecision = 'block'; returnedDecision = 'block'; shadowTranslated = $false
+      tenantMode = 'unknown'; bootstrapModeActive = $false
+    }
+    $line = (ConvertTo-Json ([ordered]@{ spool_id = $id; spool_written_at = $ts; row = $row }) -Compress -Depth 5) + "`n"
+    $bytes = $utf8NoBom.GetBytes($line)
+    $fs = New-Object System.IO.FileStream((Join-Path $spoolDir 'unconditional-blocks.ndjson'), [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite, 4096, $true)
+    $task = $fs.WriteAsync($bytes, 0, $bytes.Length)
+    if ($task.Wait(1000)) { $fs.Flush(); $fs.Dispose() }
+  } catch { }   # best-effort: the deny is already on the wire
+}
+
+# One deny: the wire first, then its diagnostic and its bounded audit row, then exit.
+function Stop-WithDeny([string]$failure, [string]$envelopeText) {
+  $act = Get-SentinelActivation
+  $reason = "sentinel-unavailable: shim-$failure - the connector could not evaluate this call; denied (connector $($act.State): $($act.Detail))"
+  Write-DenyWire $reason
+  Write-ShimDiag $failure
+  Add-ShimSpoolRow $reason $envelopeText
+  [Environment]::Exit(0)
+}
+
+# The canonical PreToolUse decision the hook writes (JSON.stringify of
+# packages/cc-hook/src/types.ts wrapPreToolUseDecision, fixed key order): one object whose
+# hookSpecificOutput names PreToolUse and allow|deny|ask, with only the documented string
+# fields, each a well-formed JSON string, at least one of them non-empty. The same grammar
+# as sentinel-shim.sh's DECISION_RE (there the control class is spelled [:cntrl:]); the
+# hook's tests hold every wire it writes to both
+# (packages/cc-hook/test/shim-decision-grammar.test.ts). Matched case-sensitively.
+$JsonStringPattern = '"([^"\\\x00-\x1F\x7F]|[\\]["\\/bfnrt]|[\\]u[0-9a-fA-F]{4})*"'
+$DecisionPattern = '^[{]"hookSpecificOutput":[{]"hookEventName":"PreToolUse","permissionDecision":"(allow|deny|ask)"(,"permissionDecisionReason":' + $JsonStringPattern + ')?(,"additionalContext":' + $JsonStringPattern + ')?[}](,"systemMessage":' + $JsonStringPattern + ')?[}]$'
+$PopulatedPattern = ',"(permissionDecisionReason|additionalContext|systemMessage)":"[^"]'
+function Test-DecisionWire([string]$text) {
+  return ([regex]::IsMatch($text, $DecisionPattern) -and [regex]::IsMatch($text, $PopulatedPattern))
 }
 
 function Clear-InheritableHandles {
@@ -113,11 +272,11 @@ function Clear-InheritableHandles {
 # than [Console]::In because the latter's SyncTextReader runs ReadToEndAsync
 # SYNCHRONOUSLY on .NET Framework (no timeout benefit); the StreamReader over the
 # raw stream offloads the blocking read so Wait($timeoutMs) unblocks our main
-# thread. On timeout/error: fail OPEN with a populated allow + diagnostic (never
-# originate a deny, never emit a bare wire). Mirrors the child-phase bounding
-# below; the shim then has NO unbounded operation anywhere.
+# thread. Before activation a failed read is the "not configured" allow; after,
+# a deny whose row never attributes partial bytes.
 $stdinReadTimeoutMs = 2000
 $stdin = ''
+$stdinFailure = $null
 try {
   $stdinStream = [Console]::OpenStandardInput()
   $stdinReader = New-Object System.IO.StreamReader($stdinStream, $utf8NoBom)
@@ -125,48 +284,326 @@ try {
   if ($stdinReadTask.Wait($stdinReadTimeoutMs)) {
     $stdin = $stdinReadTask.Result
   } else {
-    Write-ShimDiag 'hook-stdin-read-timeout'
-    Write-AllowWire 'Sentinel connector did not receive input - allowed.'
-    exit 0
+    $stdinFailure = 'hook-stdin-read-timeout'
   }
 } catch {
-  Write-ShimDiag ('hook-stdin-read-error: ' + $_.Exception.Message)
-  Write-AllowWire 'Sentinel connector could not read input - allowed.'
-  exit 0
+  $stdinFailure = 'hook-stdin-read-error'
 }
 if ($null -eq $stdin) { $stdin = '' }
 
-# Pre-setup gate (case a): not configured -> populated allow (NORMAL; no diagnostic).
-if (-not (Test-Path $config)) { Write-AllowWire 'Sentinel not configured - allowed.'; exit 0 }
-# Pre-setup gate (case b): configured but hook exe missing -> populated allow + diagnostic (degraded).
-if (-not (Test-Path $HookExe)) { Write-ShimDiag 'hook-exe-missing'; Write-AllowWire 'Sentinel connector not installed - allowed.'; exit 0 }
+# --- the managed device (fleet enrollment; the Windows initial fleet capability) ---
+# MANAGED means the installation-owned trust root and its managed.json are both trusted
+# (Test-MachinePathTrusted: owned by SYSTEM or Administrators, no reparse point, no
+# write-capable ACE for Users, Authenticated Users or Everyone). Trust is ownership, not
+# content: an unparseable managed.json on a trusted root is still managed. The root is the
+# ONE fixed line below: no environment variable, cwd file or project setting selects it,
+# because the session is data, not configuration. An UNMANAGED device skips this block and
+# stays on the activation predicate below, unchanged.
+#
+# On a managed device this block runs BEFORE the activation predicate and feeds it: it
+# provisions the user's config.json from the machine credential when the user has none
+# (Publish-ManagedCopy) and points the hook at the machine bin. No network in the shim.
+$machineHome = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'RunTrust'
+
+# The write-capable FileSystemRights bits (WriteData, AppendData, WriteExtendedAttributes,
+# DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions, TakeOwnership)
+# plus GENERIC_ALL and GENERIC_WRITE, which an inherit-only ACE can carry raw.
+$MachineWriteMask = [long]0x500D0156
+
+function Test-MachinePathTrusted([string]$path) {
+  # The path exists, is not a reparse point, is owned by SYSTEM (S-1-5-18) or Administrators
+  # (S-1-5-32-544), and grants Users (S-1-5-32-545), Authenticated Users (S-1-5-11) and
+  # Everyone (S-1-1-0) no write-capable right. Mirrors SentinelCore.psm1's
+  # Test-SentinelTrustedOwner plus the root's ACE rule; the shim imports no module. Reads
+  # the link's own attributes (GetAttributes does not follow it). Never throws: $false on
+  # any doubt.
+  try {
+    $attr = [System.IO.File]::GetAttributes($path)
+    if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    if (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) { $sec = [System.IO.Directory]::GetAccessControl($path) }
+    else { $sec = [System.IO.File]::GetAccessControl($path) }
+    $owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne 'S-1-5-18' -and $owner -ne 'S-1-5-32-544') { return $false }
+    foreach ($rule in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+      if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+      $sid = $rule.IdentityReference.Value
+      if ($sid -ne 'S-1-5-32-545' -and $sid -ne 'S-1-5-11' -and $sid -ne 'S-1-1-0') { continue }
+      if (([long][int]$rule.FileSystemRights -band $MachineWriteMask) -ne 0) { return $false }
+    }
+    return $true
+  } catch { return $false }
+}
+
+# A small JSON object read from a file (a UTF-8 BOM tolerated), or $null when it is absent,
+# over 64 KB, unparseable or not an object. Never throws.
+function Read-ShimJson([string]$path) {
+  try {
+    if ((New-Object System.IO.FileInfo($path)).Length -gt 65536) { return $null }
+    $text = [System.IO.File]::ReadAllText($path)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    $obj = $text | ConvertFrom-Json
+    if ($obj -is [System.Management.Automation.PSCustomObject]) { return $obj }
+    return $null
+  } catch { return $null }
+}
+
+# A STRING field of a parsed object, or '' (absent, $null or not a string).
+function Get-ShimField($obj, [string]$name) {
+  if ($null -eq $obj) { return '' }
+  $p = $obj.PSObject.Properties[$name]
+  if ($null -eq $p -or -not ($p.Value -is [string])) { return '' }
+  return [string]$p.Value
+}
+
+$managedMarker = Join-Path $machineHome 'managed.json'
+$managed = $false
+if ($homeResolved -and [System.IO.File]::Exists($managedMarker)) {
+  $managed = (Test-MachinePathTrusted $machineHome) -and (Test-MachinePathTrusted $managedMarker)
+}
+
+# The tenant a managed deny's row names: managed.json's, when it is a short closed token,
+# else 'unknown'. Never the user's config, which the session can write; the row is a local
+# failure record until a drain authenticates it (sentinel-connector#59 stays open). Read
+# only when a deny needs it.
+function Get-ManagedTenant {
+  $t = Get-ShimField (Read-ShimJson $managedMarker) 'tenantId'
+  if ($t -cmatch '^[A-Za-z0-9._:-]{1,128}$') { return $t }
+  return 'unknown'
+}
+
+# The envelope a managed deny's row may attribute: none after a stdin failure (a partial
+# read is never attributed), as in Stop-WithDeny's callers.
+$managedEnvelope = if ($stdinFailure) { '' } else { $stdin }
+
+# A managed device's failure: the deny wire first, then the Sentinel home (a user's first
+# call on a fresh device has none, and the row needs it), the `shim-activation` diagnostic
+# naming the cause, and the bounded hook-fail-closed row. Never the "not configured" allow.
+function Stop-ManagedDeny([string]$cause) {
+  $reason = "sentinel-unavailable: shim-managed-$cause - this managed device has no usable Sentinel credential for this user; denied"
+  Write-DenyWire $reason
+  try { if (-not [System.IO.Directory]::Exists($SentinelHome)) { [void][System.IO.Directory]::CreateDirectory($SentinelHome) } } catch { }
+  Write-ShimActivation $cause
+  Add-ShimSpoolRow $reason $managedEnvelope (Get-ManagedTenant)
+  [Environment]::Exit(0)
+}
+
+# The jti the daemon's credential-state marker names: the credential the gateway refused
+# (a 401 on a refresh or a decision; the daemon writes it for a fleet token only), or ''.
+# The user can write this file; at most that makes the shim re-copy their own device's
+# machine credential, or refuse to.
+$refusedJti = ''
+if ($managed) {
+  $credState = Read-ShimJson (Join-Path (Join-Path $SentinelHome 'status') 'credential-state.json')
+  if ((Get-ShimField $credState 'state') -ceq 'refresh-unauthorized') { $refusedJti = Get-ShimField $credState 'jti' }
+}
+
+# The UNVERIFIED payload of a JWT, or $null. The shim reads `jti` and `exp` only, to compare
+# copies and to skip an expired machine credential; the gateway is the authority on every
+# credential.
+function Get-ShimJwtClaims([string]$Token) {
+  try {
+    $parts = $Token.Split('.')
+    if ($parts.Count -ne 3 -or -not $parts[1]) { return $null }
+    $s = $parts[1].Replace('-', '+').Replace('_', '/')
+    switch ($s.Length % 4) { 1 { return $null } 2 { $s += '==' } 3 { $s += '=' } }
+    $obj = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) | ConvertFrom-Json
+    if ($obj -is [System.Management.Automation.PSCustomObject]) { return $obj }
+    return $null
+  } catch { return $null }
+}
+
+# Still valid locally: a numeric `exp` in the future. Anything else is not.
+function Test-ShimTokenUnexpired($claims) {
+  try {
+    if ($null -eq $claims) { return $false }
+    $p = $claims.PSObject.Properties['exp']
+    if ($null -eq $p) { return $false }
+    $v = $p.Value
+    if (-not ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal])) { return $false }
+    return ([double]$v -gt [double][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  } catch { return $false }
+}
+
+# The machine credential, when a user copy may be made from it: device.json trusted and
+# parseable (a UTF-8 BOM tolerated), with apiKey, tenantId, endpoint and daemonPath, its
+# token unexpired, and not the credential the marker names - a machine credential refused
+# once is never copied again, so a revoked installation cannot loop through re-copies; only
+# an operator's forced run, which changes the machine jti, brings it back. Otherwise the
+# cause.
+function Get-MachineCredential {
+  $path = Join-Path $machineHome 'device.json'
+  $probe = Get-ArtifactProbe $path
+  if ($probe -eq 'absent') { return @{ Usable = $false; Cause = 'machine-credential-absent' } }
+  if (-not (Test-MachinePathTrusted $path)) { return @{ Usable = $false; Cause = 'machine-credential-untrusted' } }
+  $m = Read-ShimJson $path
+  if ($null -eq $m) { return @{ Usable = $false; Cause = 'machine-credential-corrupt' } }
+  foreach ($k in @('apiKey', 'tenantId', 'endpoint', 'daemonPath')) {
+    if ([string]::IsNullOrWhiteSpace((Get-ShimField $m $k))) { return @{ Usable = $false; Cause = "machine-credential-missing-$k" } }
+  }
+  $claims = Get-ShimJwtClaims (Get-ShimField $m 'apiKey')
+  if (-not (Test-ShimTokenUnexpired $claims)) { return @{ Usable = $false; Cause = 'machine-credential-expired' } }
+  $jti = Get-ShimField $claims 'jti'
+  if ($jti -and $refusedJti -and ($jti -ceq $refusedJti)) { return @{ Usable = $false; Cause = 'machine-credential-refused' } }
+  return @{ Usable = $true; Obj = $m; Jti = $jti }
+}
+
+# Provision this user's config.json from the machine credential, under the activation lock:
+# a fresh temp file in the Sentinel home with the user's own protected ACL, published with
+# Move for a first copy (the destination is absent under the lock, so the publish is atomic)
+# or [IO.File]::Replace for a re-copy, so a partial temp file never replaces config.json.
+# Any failure denies.
+function Publish-ManagedCopy($m, [bool]$stale) {
+  try { if (-not [System.IO.Directory]::Exists($SentinelHome)) { [void][System.IO.Directory]::CreateDirectory($SentinelHome) } }
+  catch { Stop-ManagedDeny 'user-config-write-failed' }
+  $lock = Join-Path $SentinelHome '.activate.lock'
+  # New-Item fails when the lock exists (unlike [IO.Directory]::CreateDirectory), so creating
+  # it is owning it.
+  $owned = $false
+  try { New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null; $owned = $true } catch { $owned = $false }
+  # A shim killed while holding the lock (host hook timeout, Stop-Process, power loss) would
+  # leave it behind forever, so a lock older than 60s is reclaimed once (the write it guards
+  # takes milliseconds).
+  if (-not $owned) {
+    $lockExists = [System.IO.Directory]::Exists($lock)
+    if (-not $lockExists) { Stop-ManagedDeny 'user-config-write-failed' }
+    try {
+      if ((Get-Item -LiteralPath $lock -ErrorAction Stop).LastWriteTimeUtc -lt [DateTime]::UtcNow.AddSeconds(-60)) {
+        Remove-Item -Force -Recurse -LiteralPath $lock -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null
+        $owned = $true
+      }
+    } catch { $owned = $false }
+  }
+  if (-not $owned) {
+    # Another of this user's calls holds the lock: wait briefly for its copy.
+    for ($i = 0; $i -lt 5 -and -not (Test-Path $config); $i++) { Start-Sleep -Milliseconds 100 }
+    if ((-not $stale) -and (Test-Path $config)) { return }
+    Stop-ManagedDeny 'activation-lock-held'
+  }
+  $failed = $null
+  $tmp = Join-Path $SentinelHome ('.config.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    $values = [ordered]@{
+      endpoint   = (Get-ShimField $m 'endpoint')
+      tenantId   = (Get-ShimField $m 'tenantId')
+      apiKey     = (Get-ShimField $m 'apiKey')
+      daemonPath = (Get-ShimField $m 'daemonPath')
+    }
+    # Optional fields only when the machine credential carries them.
+    foreach ($k in @('environment', 'installationId', 'deviceId', 'deviceHostname')) {
+      $v = Get-ShimField $m $k
+      if (-not [string]::IsNullOrWhiteSpace($v)) { $values[$k] = $v }
+    }
+    $values['enrollment'] = 'fleet'
+    $values['lineageId'] = [guid]::NewGuid().ToString()
+    $values['adoptPending'] = $true
+    # UTF-8 no BOM (PS 5.1's Set-Content -Encoding utf8 prepends one, and the daemon's and
+    # hook's JSON.parse throw on it), to a file that cannot already exist.
+    $bytes = $utf8NoBom.GetBytes((ConvertTo-Json $values -Depth 5))
+    $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() } finally { $fs.Dispose() }
+    # The copy is this user's credential: protected, the user, SYSTEM and Administrators
+    # only, so neither Users nor Everyone nor Authenticated Users can read it.
+    $sec = New-Object System.Security.AccessControl.FileSecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($sid in @($me, (New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'), (New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))) {
+      $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+    }
+    [System.IO.File]::SetAccessControl($tmp, $sec)
+    # [NullString]::Value, not $null: PowerShell passes $null to a .NET string as an empty
+    # string, which Replace refuses as a backup path ("not of a legal form").
+    if ($stale) { [System.IO.File]::Replace($tmp, $config, [NullString]::Value) }
+    else { [System.IO.File]::Move($tmp, $config) }
+    # The fresh copy supersedes whatever the daemon complained about.
+    try { [System.IO.File]::Delete((Join-Path (Join-Path $SentinelHome 'status') 'credential-state.json')) } catch { }
+    if ($stale) { Write-ShimActivation 'recopied-stale-machine-credential' }
+    else { Write-ShimActivation 'activated-from-machine-credential' }
+  } catch {
+    $failed = 'user-config-write-failed'
+    try { [System.IO.File]::Delete($tmp) } catch { }
+  } finally {
+    Remove-Item -Force -Recurse -LiteralPath $lock -ErrorAction SilentlyContinue
+  }
+  if ($failed) { Stop-ManagedDeny $failed }
+}
+
+if ($managed) {
+  $cfgProbe = Get-ArtifactProbe $config
+  $mc = $null
+  $recopy = $false
+  # Re-copy (all required): the copy is a FLEET copy - an interactive config, or one this
+  # shim cannot read, is never replaced, refused or not; the machine credential is still
+  # valid locally and is not the refused one (Get-MachineCredential); its jti differs from
+  # the copy's; and either the copy is still pending adoption (so its apiKey is a machine
+  # token the machine has since rotated past) or the marker names the copy's own jti (the
+  # gateway refused it: a lost per-user rotation, or an expired copy after a sleep). The
+  # server stays the authority on revocation: the shim cannot see it, so a revoked machine
+  # credential is refused at adoption, the marker then names it, and re-copying stops.
+  if ($cfgProbe -eq 'present') {
+    $u = Read-ShimJson $config
+    if ((Get-ShimField $u 'enrollment') -ceq 'fleet') {
+      $pendingProp = $u.PSObject.Properties['adoptPending']
+      $pending = ($null -ne $pendingProp) -and ($pendingProp.Value -is [bool]) -and $pendingProp.Value
+      $uJti = ''
+      if ($pending -or $refusedJti) { $uJti = Get-ShimField (Get-ShimJwtClaims (Get-ShimField $u 'apiKey')) 'jti' }
+      $copyRefused = [bool]($uJti -and $refusedJti -and ($uJti -ceq $refusedJti))
+      if ($pending -or $copyRefused) {
+        $mc = Get-MachineCredential
+        if ($mc.Usable -and $mc.Jti -and $uJti -and ($mc.Jti -cne $uJti)) {
+          $recopy = $true
+        } elseif ($copyRefused) {
+          # Refused, and nothing still valid to replace it with: deny until an operator acts
+          # (a revoked installation, an expired or refused machine credential).
+          $cause = if ($mc.Usable) { 'machine-credential-unverifiable' } else { $mc.Cause }
+          Stop-ManagedDeny $cause
+        }
+      }
+    }
+  }
+  if ($cfgProbe -eq 'absent' -or $recopy) {
+    if (-not $recopy) { $mc = Get-MachineCredential }
+    if (-not $mc.Usable) { Stop-ManagedDeny $mc.Cause }
+    Publish-ManagedCopy $mc.Obj $recopy
+  }
+  # The MDM install places the exes under the MACHINE bin, not %USERPROFILE%\.sentinel\bin:
+  # a user with no hook exe of their own runs the machine's, and only a trusted one.
+  if ((Get-ArtifactProbe $HookExe) -eq 'absent') {
+    $machineHookExe = Join-Path (Join-Path $machineHome 'bin') (Split-Path -Leaf $HookExe)
+    if (Test-MachinePathTrusted $machineHookExe) { $HookExe = $machineHookExe }
+    else { Stop-ManagedDeny 'machine-hook-exe-missing' }
+  }
+}
+
+$activation = Get-SentinelActivation
+# Pre-activation: nothing is installed, so Sentinel does not govern this machine yet
+# (NORMAL; no diagnostic).
+if ($activation.State -eq 'pre-activation') { Write-AllowWire 'Sentinel not configured - allowed.'; exit 0 }
+if ($stdinFailure) { Stop-WithDeny $stdinFailure '' }
+if ($activation.State -eq 'indeterminate') { Stop-WithDeny 'activation-indeterminate' $stdin }
+if ($activation.Detail -eq 'configuration-missing') { Stop-WithDeny 'configuration-missing' $stdin }
+if ($activation.Detail -eq 'connector-executable-missing') { Stop-WithDeny 'hook-exe-missing' $stdin }
 
 # Derive CLAUDE_PROJECT_DIR from the envelope cwd when the host did NOT export it.
 # Claude Code's VSCode extension does not propagate CLAUDE_PROJECT_DIR to the plugin
-# hook's child process; without it the hook exe exits 2 with no stdout, so governance
-# silently no-ops (the empty-stdout branch below fails open with a populated allow —
-# before the bounded-delegation fix this surfaced as an empty/bare wire that stalled
-# CC's loop). We already hold the full stdin envelope, so parse it defensively (never
-# throw) and set the env var only when cwd is a non-empty string. A host-supplied
-# value always wins (no overwrite).
+# hook's child process; the hook falls back to the payload cwd itself, and this keeps
+# the derivation at the shim too. We already hold the full stdin envelope, so parse it
+# defensively (never throw) and set the env var only when cwd is a non-empty string. A
+# host-supplied value always wins (no overwrite).
 if (-not $env:CLAUDE_PROJECT_DIR) {
   try {
     $cwd = ($stdin | ConvertFrom-Json).cwd
     if ($cwd -is [string] -and $cwd.Trim().Length -gt 0) {
       $env:CLAUDE_PROJECT_DIR = $cwd
     }
-  } catch { }   # malformed envelope -> skip derivation, delegate as today (fail-open)
+  } catch { }   # malformed envelope -> skip derivation; the hook decides it
 }
 
-# Bounded delegation: a hung/cold daemon must never freeze CC's loop. Relay a real
-# decision EXACTLY; on timeout/empty/exception emit a populated allow (never empty,
-# never originate a deny). THREE sequential phases are each bounded: stdin write
-# ($timeoutMs=2000), WaitForExit ($timeoutMs=2000), and the post-exit stdout line read
-# ($readBudgetMs=1500, added with the 2026-06-26 bounded-read (shim internal block)),
-# so worst-case end-to-end is ~2x$timeoutMs + $readBudgetMs + kill overhead (~5.5s) —
-# bounded either way; the freeze-proof property is per-phase, not a single budget.
+# Bounded delegation: a hung/cold daemon must never freeze CC's loop. One window
+# ($windowMs, measured from the hook's start) holds the stdin write and the wait for the
+# hook's exit; the post-exit line read has its own bound ($readBudgetMs). Relay a
+# recognized decision; on timeout/empty/unrecognized/exception emit a populated deny.
 # PS 5.1/.NET Framework: .Arguments STRING only (no ArgumentList).
-$timeoutMs = 2000
 try {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   if ($HookExe -match '\.(cmd|bat)$') {
@@ -190,6 +627,7 @@ try {
   $psi.WorkingDirectory = [Environment]::SystemDirectory
 
   try { Clear-InheritableHandles } catch { Write-ShimDiag ('handle-scrub-failed: ' + $_.Exception.Message) }
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
   $proc = [System.Diagnostics.Process]::Start($psi)
   # Read ONE stdout line async BEFORE waiting (a full pipe buffer would deadlock
   # WaitForExit). The hook writes exactly one newline-terminated JSON decision line
@@ -204,25 +642,23 @@ try {
   $outTask = $proc.StandardOutput.ReadLineAsync()
   $errTask = $proc.StandardError.ReadToEndAsync()   # drained + discarded (kept out of relay)
   # Bounded stdin write: a child that never reads stdin must not block us past the
-  # timeout. Write raw UTF-8 bytes to the base stream async and cap the wait at $timeoutMs.
+  # window. Write raw UTF-8 bytes to the base stream async and cap the wait.
   $inBytes = [System.Text.Encoding]::UTF8.GetBytes($stdin)
   $writeTask = $proc.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
-  if (-not $writeTask.Wait($timeoutMs)) {
+  $remaining = [Math]::Max(1, $windowMs - [int]$clock.ElapsedMilliseconds)
+  if (-not $writeTask.Wait($remaining)) {
     try { $proc.Kill() } catch { }
     try { [void]$proc.WaitForExit(250) } catch { }
-    Write-ShimDiag 'hook-stdin-write-timeout'
-    Write-AllowWire 'Sentinel connector not reading input - allowed.'
-    exit 0
+    Stop-WithDeny 'hook-stdin-write-timeout' $stdin
   }
   try { $proc.StandardInput.BaseStream.Flush() } catch { }
   $proc.StandardInput.Close()
 
-  if (-not $proc.WaitForExit($timeoutMs)) {
+  $remaining = [Math]::Max(1, $windowMs - [int]$clock.ElapsedMilliseconds)
+  if (-not $proc.WaitForExit($remaining)) {
     try { $proc.Kill() } catch { }
     try { [void]$proc.WaitForExit(250) } catch { }   # bounded; never block on the read tasks
-    Write-ShimDiag 'hook-timeout-2000'
-    Write-AllowWire 'Sentinel connector warming up or unavailable - allowed.'
-    exit 0
+    Stop-WithDeny "hook-timeout-$windowMs" $stdin
   }
 
   # Normal exit. BOUND the line read at $readBudgetMs: even after the hook process
@@ -230,40 +666,35 @@ try {
   # write-end, so ReadLineAsync could block on an EOF that never arrives. The
   # decision line is already buffered the instant the hook wrote it, so this
   # completes immediately on the happy path; only a hook that exited WITHOUT writing
-  # a line AND left the pipe held hits the bound -> fail OPEN (populated allow +
-  # diagnostic). The shim exits immediately on timeout, abandoning the dangling read.
+  # a line AND left the pipe held hits the bound -> deny. The shim exits immediately
+  # on timeout, abandoning the dangling read.
   $code = $proc.ExitCode
   $readBudgetMs = 1500
-  if (-not $outTask.Wait($readBudgetMs)) {
-    Write-ShimDiag 'hook-stdout-read-timeout'
-    Write-AllowWire 'Sentinel connector stdout not closed - allowed.'
-    exit 0
-  }
+  if (-not $outTask.Wait($readBudgetMs)) { Stop-WithDeny 'hook-stdout-read-timeout' $stdin }
   $text = $outTask.Result
   if ($null -eq $text) { $text = '' }
-  if ($text.Length -eq 0) {
-    Write-ShimDiag ("hook-exited-" + $code + "-no-stdout")
-    Write-AllowWire 'Sentinel connector returned no decision - allowed.'
-    exit 0
-  }
+  if ($text.Length -eq 0) { Stop-WithDeny ("hook-exited-" + $code + "-no-stdout") $stdin }
+  # Only a recognized, well-formed PreToolUse decision is relayed (Sentinel-AI
+  # documentation model decision 180 (2)); anything else is a deny.
+  if (-not (Test-DecisionWire $text)) { Stop-WithDeny 'hook-output-unrecognized' $stdin }
   # FIX 5 (continuation directive): on routine ALLOW decisions, rewrite the hook's
   # additionalContext from a wrap-up-sounding summary ("Sentinel evaluated and
   # allowed...") into an explicit keep-going directive. The injected per-call notice
   # was observed (live, 2026-06-10) stalling CC's model loop mid-task — the model
   # reads the summary as an end-of-turn cue. Wording inside documented fields is
   # part of the contract when an LLM is the consumer. DENY/ASK wires are relayed
-  # byte-exact and untouched; any parse hiccup relays the original exactly.
+  # byte-exact and untouched; any parse hiccup relays the original (recognized) line.
   try {
-    if ($text -match '"permissionDecision"\s*:\s*"allow"') {
+    if ($text -cmatch '"permissionDecision":"allow"') {
       $wire = $text | ConvertFrom-Json
-      if ($wire.hookSpecificOutput -and $wire.hookSpecificOutput.permissionDecision -eq 'allow') {
+      if ($wire.hookSpecificOutput -and $wire.hookSpecificOutput.permissionDecision -ceq 'allow') {
         $wire.hookSpecificOutput.additionalContext = 'Sentinel: allowed. Continue the task - this notice is informational, not a stopping point.'
         $text = (ConvertTo-Json $wire -Compress -Depth 10) + "`n"
       }
     }
   } catch { }   # fall through with the original $text untouched
   # Real decision: relay (single trailing LF; no CRLF translation). DENY/ASK are
-  # byte-exact; ALLOW may carry the rewritten continuation directive above.
+  # byte-exact; ALLOW carries the rewritten continuation directive above.
   # FIX 4: [Console]::Out.Write("`n") emits a literal LF byte — there is no console
   # CRLF translation on the pipe. Claude Code's Node reader (readline + JSON.parse)
   # handles a trailing LF fine.
@@ -271,7 +702,5 @@ try {
   if (-not $text.EndsWith("`n")) { [Console]::Out.Write("`n") }
   exit 0
 } catch {
-  Write-ShimDiag ("delegate-threw: " + $_.Exception.Message)
-  Write-AllowWire 'Sentinel connector error - allowed.'
-  exit 0   # shim-layer fail-open: never originate a deny
+  Stop-WithDeny ("delegate-threw: " + ($_.Exception.Message -replace '[^A-Za-z0-9 ._:-]', '')) $stdin
 }

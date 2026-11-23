@@ -259,6 +259,35 @@ function Test-SentinelCredentialValid {
 }
 
 # ---------------------------------------------------------------------------
+# Get-JwtExpiryMs: the `exp` claim of an UNVERIFIED JWT payload, in ms since epoch, or 0
+# when it cannot be read. `exp` is seconds per RFC 7519; device.json records ms, which is
+# the repo's convention for expiring credentials. Pure; never throws.
+# ---------------------------------------------------------------------------
+function Get-JwtExpiryMs {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$Token)
+    if ([string]::IsNullOrWhiteSpace($Token)) { return 0 }
+    $parts = $Token.Split('.')
+    if ($parts.Count -lt 2) { return 0 }
+    $json = ConvertFrom-Base64Url -Segment $parts[1]
+    if ($null -eq $json) { return 0 }
+    try {
+        $payload = $json | ConvertFrom-Json
+        if ($payload.PSObject.Properties.Name -notcontains 'exp') { return 0 }
+        $expSec = [long][double]$payload.exp
+        if ($expSec -le 0) { return 0 }
+        return $expSec * 1000L
+    } catch { return 0 }
+}
+
+# Module-wide "log file only" switch. Invoke-SentinelFleetEnroll sets it for its duration
+# (restored in a finally): an unattended MDM run's stdout is stored per device by the MDM,
+# where tenant admins can read it, so no installer log line may reach the console there.
+# The entry point's one success line (stdout) and one redacted failure line (stderr) are
+# written by sentinel-install.ps1 itself, not through Write-InstallLog.
+$script:SentinelLogFileOnly = $false
+
+# ---------------------------------------------------------------------------
 # Write-InstallLog: emit to console AND $SentinelHome\logs\install.log.
 # Callers MUST pre-redact any secrets before passing a message here.
 # ---------------------------------------------------------------------------
@@ -267,14 +296,20 @@ function Write-InstallLog {
     param(
         [Parameter(Mandatory)][string]$Message,
         [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO',
-        [string]$LogFile
+        [string]$LogFile,
+        # Log file only, no console line (e.g. a 429 retry hint, which stays out of the
+        # MDM command's captured output).
+        [switch]$FileOnly
     )
     $ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fffK')
     $line = "[$ts] [$Level] $Message"
-    switch ($Level) {
-        'ERROR' { Write-Host $line -ForegroundColor Red }
-        'WARN'  { Write-Host $line -ForegroundColor Yellow }
-        default { Write-Host $line }
+    $quiet = $FileOnly -or $script:SentinelLogFileOnly
+    if (-not $quiet) {
+        switch ($Level) {
+            'ERROR' { Write-Host $line -ForegroundColor Red }
+            'WARN'  { Write-Host $line -ForegroundColor Yellow }
+            default { Write-Host $line }
+        }
     }
     if ($LogFile) {
         try {
@@ -285,7 +320,9 @@ function Write-InstallLog {
             # UTF8Encoding($false) does not. Matches the shim's Write-ShimDiag fix.
             [System.IO.File]::AppendAllText($LogFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
         } catch {
-            Write-Host "[$ts] [WARN] failed to append to log file: $($_.Exception.Message)" -ForegroundColor Yellow
+            if (-not $quiet) {
+                Write-Host "[$ts] [WARN] failed to append to log file: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
         }
     }
 }
@@ -313,6 +350,95 @@ function Set-RestrictiveAcl {
         }
     } catch {
         Write-InstallLog -Message "ACL hardening failed for ${Path} (continuing): $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Write-ManagedSettingsDropIn: the Claude Code managed-settings DROP-IN.
+# Writes ONE file, <ClaudeCode>\managed-settings.d\50-runtrust.json, so an MDM-enrolled
+# machine trusts the RunTrust marketplace and enables the plugin for every local user.
+# NEVER touches managed-settings.json; never sets allowManagedHooksOnly.
+#   'created'   — the drop-in did not exist
+#   'unchanged' — it existed and already carries both keys with the template's values
+#   'merged'    — it existed, named NEITHER key, and the two keys were added to it
+#   'refused'   — it existed and is not ours to rewrite (a key is already defined, or it
+#                 is not a JSON object, or an I/O error) — the caller WARNS and continues
+# Never throws. CLAUDE_MANAGED_SETTINGS_HOME overrides the ClaudeCode directory.
+# ---------------------------------------------------------------------------
+function Write-ManagedSettingsDropIn {
+    [CmdletBinding()]
+    param([string]$LogFile)
+
+    $base = if ($env:CLAUDE_MANAGED_SETTINGS_HOME) { $env:CLAUDE_MANAGED_SETTINGS_HOME }
+            elseif ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'ClaudeCode' }
+            else { 'C:\Program Files\ClaudeCode' }
+    $dir  = Join-Path $base 'managed-settings.d'
+    $path = Join-Path $dir '50-runtrust.json'
+
+    $marketplaces = [ordered]@{ runtrust = [ordered]@{ source = [ordered]@{ source = 'github'; repo = 'runtrust/runtrust-marketplace' } } }
+    $plugins      = [ordered]@{ 'sentinel@runtrust' = $true }
+
+    # Atomic publish: write a sibling temp file, then Move-Item -Force over the target, so a
+    # crash mid-write can never leave Claude Code a truncated drop-in. WriteAllText, not
+    # Set-Content -Encoding utf8: PS 5.1 would prepend a BOM and Claude Code's JSON parse
+    # would throw (the no-BOM discipline of Save-SentinelConfig). Move-Item, not the
+    # 3-argument [IO.File]::Move overload, which is .NET Core only.
+    $publish = {
+        param([string]$Text)
+        $tmp = "$path.tmp-$PID"
+        try {
+            [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+            Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw
+        }
+    }
+
+    try {
+        if (-not (Test-Path $path)) {
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $obj = [ordered]@{ extraKnownMarketplaces = $marketplaces; enabledPlugins = $plugins }
+            & $publish ($obj | ConvertTo-Json -Depth 10)
+            Write-InstallLog -Message "managed-settings drop-in created at $path" -Level INFO -LogFile $LogFile
+            return 'created'
+        }
+
+        $existing = $null
+        try { $existing = Get-Content -Raw $path | ConvertFrom-Json } catch { $existing = $null }
+        if ($null -eq $existing -or -not ($existing -is [pscustomobject])) {
+            Write-InstallLog -Message "managed-settings drop-in at $path is not a JSON object; leaving it untouched" -Level WARN -LogFile $LogFile
+            return 'refused'
+        }
+
+        $names = @($existing.PSObject.Properties.Name)
+        $hasM = $names -contains 'extraKnownMarketplaces'
+        $hasP = $names -contains 'enabledPlugins'
+
+        if ($hasM -and $hasP) {
+            $sameM = ($existing.extraKnownMarketplaces | ConvertTo-Json -Depth 10 -Compress) -eq ($marketplaces | ConvertTo-Json -Depth 10 -Compress)
+            $sameP = ($existing.enabledPlugins | ConvertTo-Json -Depth 10 -Compress) -eq ($plugins | ConvertTo-Json -Depth 10 -Compress)
+            if ($sameM -and $sameP) {
+                Write-InstallLog -Message "managed-settings drop-in at $path already matches; left untouched" -Level INFO -LogFile $LogFile
+                return 'unchanged'
+            }
+        }
+        if ($hasM -or $hasP) {
+            Write-InstallLog -Message "managed-settings drop-in at $path already defines extraKnownMarketplaces or enabledPlugins and differs; leaving it untouched — add the runtrust marketplace and sentinel@runtrust by hand" -Level WARN -LogFile $LogFile
+            return 'refused'
+        }
+
+        # Merge exactly the two keys onto the parsed object; every other key survives.
+        $merged = [ordered]@{}
+        foreach ($n in $names) { $merged[$n] = $existing.$n }
+        $merged['extraKnownMarketplaces'] = $marketplaces
+        $merged['enabledPlugins'] = $plugins
+        & $publish ($merged | ConvertTo-Json -Depth 10)
+        Write-InstallLog -Message "managed-settings drop-in at $path merged (two RunTrust keys added)" -Level INFO -LogFile $LogFile
+        return 'merged'
+    } catch {
+        Write-InstallLog -Message "managed-settings drop-in at ${path} could not be written (continuing): $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+        return 'refused'
     }
 }
 
@@ -814,6 +940,1041 @@ function Get-SentinelEnvironmentLabel {
     return $u.Host.Split('.')[0].ToLowerInvariant()
 }
 
+# ---------------------------------------------------------------------------
+# Set-RestrictiveMachineAcl: the MACHINE-scoped ACL — SYSTEM and
+# Administrators FullControl, Users ReadAndExecute on containers and Read on files,
+# inherited broad access stripped. Distinct from Set-RestrictiveAcl, which grants the
+# CURRENT user full control: that is wrong here, because the current user is SYSTEM and
+# every local user must be able to READ device.json (decision D3 — the device is the
+# trust boundary, and each user's first use copies the credential).
+# Well-known SIDs, never display names: this runs on non-English Windows too.
+# Never throws: warns and RETURNS [bool] — $true only when the path ends up owned by
+# Administrators or SYSTEM AND the grant AND the foreign-ACE removal all succeeded. The
+# caller decides; Invoke-SentinelFleetEnroll fails closed on $false.
+# ---------------------------------------------------------------------------
+function Set-RestrictiveMachineAcl {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Path, [string]$LogFile)
+    try {
+        $isContainer = (Test-Path $Path -PathType Container)
+        # (OI)(CI) are container-only inheritance flags — invalid on a file.
+        $system = if ($isContainer) { '*S-1-5-18:(OI)(CI)F' }     else { '*S-1-5-18:(F)' }
+        $admins = if ($isContainer) { '*S-1-5-32-544:(OI)(CI)F' } else { '*S-1-5-32-544:(F)' }
+        $users  = if ($isContainer) { '*S-1-5-32-545:(OI)(CI)RX' } else { '*S-1-5-32-545:(R)' }
+        # Take ownership first: a standard user may pre-create the directory under
+        # %ProgramData%, and an owner keeps WRITE_DAC whatever the DACL says, so it could
+        # re-ACL the path and replace device.json. Not recursive, matching the grant below.
+        # Needs elevation; an unelevated run warns, still applies the grant, and reports
+        # failure unless the path was already owned by Administrators or SYSTEM.
+        $owned = $true
+        $ownOut = & icacls "$Path" /setowner '*S-1-5-32-544' 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $owned = $false
+            try {
+                $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+                $owned = ($ownerSid -eq 'S-1-5-18' -or $ownerSid -eq 'S-1-5-32-544')
+            } catch { $owned = $false }
+            Write-InstallLog -Message "machine ACL setowner to Administrators returned non-zero for ${Path} (continuing; already admin/SYSTEM-owned=$owned): $ownOut" -Level WARN -LogFile $LogFile
+        }
+        # Narrow FIRST, never widen: /inheritance:r drops the inherited %ProgramData% ACEs and
+        # /grant:r sets the three allowlisted grants in one call (no /reset, which would
+        # re-inherit the parent's "Users may create" ACEs for a moment).
+        $out = & icacls "$Path" /inheritance:r /grant:r $system /grant:r $admins /grant:r $users 2>&1
+        $grantOk = ($LASTEXITCODE -eq 0)
+        if (-not $grantOk) {
+            Write-InstallLog -Message "machine ACL hardening returned non-zero for ${Path}: $out" -Level WARN -LogFile $LogFile
+        }
+        # Then remove every remaining EXPLICIT ACE that is not an allowlisted grant: /grant:r
+        # only replaces the NAMED trustees' grants, so a planted Everyone:F, Authenticated
+        # Users:F or per-user ACE (or a deny on an allowlisted SID) would otherwise survive.
+        $pruneOk = $false
+        if ($grantOk) {
+            try {
+                $allow = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')
+                $pruneOk = $true
+                $rules = @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+                foreach ($r in $rules) {
+                    $sid = $r.IdentityReference.Value
+                    $mode = $null
+                    if ($allow -notcontains $sid) { $mode = '/remove' }
+                    elseif ($r.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) { $mode = '/remove:d' }
+                    if (-not $mode) { continue }
+                    $rmOut = & icacls "$Path" $mode "*$sid" 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        $pruneOk = $false
+                        Write-InstallLog -Message "machine ACL could not remove a foreign ACE ($sid) on ${Path}: $rmOut" -Level WARN -LogFile $LogFile
+                    }
+                }
+                # Verify the end state rather than trusting each exit code.
+                $left = @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+                    ($allow -notcontains $_.IdentityReference.Value) -or
+                    ($_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny)
+                })
+                if ($left.Count -gt 0) {
+                    $pruneOk = $false
+                    Write-InstallLog -Message "machine ACL on $Path still carries $($left.Count) non-allowlisted ACE(s)" -Level WARN -LogFile $LogFile
+                }
+            } catch {
+                $pruneOk = $false
+                Write-InstallLog -Message "machine ACL foreign-ACE removal failed for ${Path}: $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+            }
+        }
+        if ($grantOk -and $pruneOk) {
+            Write-InstallLog -Message "machine ACL set on $Path (SYSTEM+Administrators full, Users read)" -Level INFO -LogFile $LogFile
+        }
+        return [bool]($owned -and $grantOk -and $pruneOk)
+    } catch {
+        Write-InstallLog -Message "machine ACL hardening failed for ${Path} (continuing): $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+        return $false
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Get-SentinelMachinePathRefusal: why a machine-root path must NOT be used, or $null when
+# it may. Standard users can create folders under %ProgramData%, so a pre-existing root is
+# a squat candidate: refused when it is a junction/symlink/other reparse point (writes would
+# land wherever it points) or, unless -ReparseOnly, when its owner is not SYSTEM (S-1-5-18)
+# or Administrators (S-1-5-32-544) — an owner keeps WRITE_DAC whatever the DACL says. An
+# absent path is fine (the caller creates it). Never throws; an uninspectable path is
+# refused. -ReparseOnly is for a directory this run has just created or will re-own.
+# ---------------------------------------------------------------------------
+function Get-SentinelMachinePathRefusal {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [switch]$ReparseOnly)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $item = Get-Item -LiteralPath $Path -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return 'is a junction, symlink or other reparse point'
+        }
+        if (-not $item.PSIsContainer) { return 'exists and is not a directory' }
+        if ($ReparseOnly) { return $null }
+        $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+            return "is owned by $ownerSid, not SYSTEM or Administrators"
+        }
+        return $null
+    } catch {
+        return "could not be inspected ($($_.Exception.Message))"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Test-SentinelTrustedOwner: $true when the file or directory at -Path is owned by SYSTEM
+# (S-1-5-18) or Administrators (S-1-5-32-544) and is not a reparse point. A machine file a
+# standard user owns (they keep WRITE_DAC over it) may have been planted, so it is not
+# trusted. Never throws; $false on any error.
+# ---------------------------------------------------------------------------
+function Test-SentinelTrustedOwner {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        return [bool]($ownerSid -eq 'S-1-5-18' -or $ownerSid -eq 'S-1-5-32-544')
+    } catch {
+        return $false
+    }
+}
+
+# ---------------------------------------------------------------------------
+# New-SentinelMachineDirectory: create a machine directory WITH its final DACL in one call
+# ([IO.Directory]::CreateDirectory(path, DirectorySecurity), .NET Framework / PS 5.1):
+# protected (no inheritance from %ProgramData%, whose ACEs let Users create files), granting
+# exactly SYSTEM and Administrators FullControl and Users ReadAndExecute, container+object
+# inherit. Owner Administrators when the process may assign it; otherwise the creator, and
+# Set-RestrictiveMachineAcl's /setowner decides. There is never a moment where a local user
+# could plant a file in it. Throws on failure.
+# ---------------------------------------------------------------------------
+function New-SentinelMachineDirectory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $build = {
+        param([bool]$WithOwner)
+        $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $sec.SetAccessRuleProtection($true, $false)
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $none = [System.Security.AccessControl.PropagationFlags]::None
+        foreach ($pair in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier $pair[0]
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid,
+                [System.Security.AccessControl.FileSystemRights]$pair[1], $inherit, $none,
+                [System.Security.AccessControl.AccessControlType]::Allow)
+            $sec.AddAccessRule($rule)
+        }
+        if ($WithOwner) { $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544')) }
+        return $sec
+    }
+    try {
+        [void][System.IO.Directory]::CreateDirectory($Path, (& $build $true))
+    } catch {
+        # Not allowed to assign Administrators as owner (e.g. an unelevated test run).
+        [void][System.IO.Directory]::CreateDirectory($Path, (& $build $false))
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Write-SentinelMachineDeviceJson: the machine device.json writer (written
+# atomically, temp + rename). Merges $Values over the existing file (unknown keys such as
+# deviceSalt survive), writes the whole document UTF-8 without a BOM to a fresh, uniquely
+# named temp file in the SAME directory (FileMode CreateNew: never opens, appends to or
+# partially overwrites an existing file or a planted link), then publishes it with
+# Move-Item -Force. Move-Item, not the 3-argument [IO.File]::Move overload (.NET Core only).
+# Throws on failure after removing its temp file.
+# ---------------------------------------------------------------------------
+function Write-SentinelMachineDeviceJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][hashtable]$Values
+    )
+    $merged = Read-SentinelConfig -ConfigPath $Path
+    foreach ($k in $Values.Keys) { $merged[$k] = $Values[$k] }
+    $absPath = [System.IO.Path]::GetFullPath($Path)
+    $dir = Split-Path -Parent $absPath
+    $tmp = Join-Path $dir ('.device.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(($merged | ConvertTo-Json -Depth 10))
+        $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally { $fs.Dispose() }
+        Move-Item -LiteralPath $tmp -Destination $absPath -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Write-SentinelManagedMarker: the machine managed.json writer. The marker is what makes the
+# device MANAGED to the shim (sentinel-shim.ps1: the trust root and managed.json both
+# trusted), so a managed device whose user has no usable credential DENIES instead of
+# falling through to the "not configured" allow. It holds no secret:
+#   { "schema": 1, "tenantId", "installationId", "enrolledAtMs" }
+# installationId is a local diagnostic (exit 8's message names it); nothing sends it to the
+# server. Written like device.json: the whole document, UTF-8 without a BOM, to a fresh
+# same-directory temp file (FileMode CreateNew), published with Move-Item -Force. Throws on
+# failure after removing its temp file; the caller hardens it (Set-RestrictiveMachineAcl).
+# ---------------------------------------------------------------------------
+function Write-SentinelManagedMarker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyString()][string]$TenantId,
+        [AllowEmptyString()][string]$InstallationId,
+        [long]$EnrolledAtMs = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+    )
+    $doc = [ordered]@{ schema = 1; tenantId = $TenantId; installationId = $InstallationId; enrolledAtMs = $EnrolledAtMs }
+    $absPath = [System.IO.Path]::GetFullPath($Path)
+    $dir = Split-Path -Parent $absPath
+    $tmp = Join-Path $dir ('.managed.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(($doc | ConvertTo-Json -Depth 5))
+        $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally { $fs.Dispose() }
+        Move-Item -LiteralPath $tmp -Destination $absPath -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Get-SentinelHttpFailure: classify an Invoke-RestMethod / Invoke-WebRequest failure for the
+# unattended exit codes. Status comes from the WebException response when there is one,
+# else from a "(NNN)"-style number in the message; the gateway's JSON `error` and
+# `retryAfterMs` come from ErrorDetails. Unreachable = no HTTP response at all (DNS, connect,
+# TLS, timeout) or any 5xx (the service failing; only 4xx are verdicts). Never throws. The
+# message is the transport's own text, which never carries the request body.
+# ---------------------------------------------------------------------------
+function Get-SentinelHttpFailure {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $ex = $ErrorRecord
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ex = $ErrorRecord.Exception }
+    $msg = [string]$ex.Message
+    $status = 0
+    $hasResponse = $false
+    try {
+        if ($ex -is [System.Net.WebException] -and $null -ne $ex.Response) {
+            $hasResponse = $true
+            $status = [int]$ex.Response.StatusCode
+        }
+    } catch { $status = 0 }
+    if ($status -eq 0 -and $msg -match '(?<![\d.:])([45]\d\d)(?![\d.])') { $status = [int]$Matches[1] }
+    $code = ''
+    $retryAfterMs = $null
+    $details = ''
+    try {
+        if ($ErrorRecord -is [System.Management.Automation.ErrorRecord] -and $null -ne $ErrorRecord.ErrorDetails) {
+            $details = [string]$ErrorRecord.ErrorDetails.Message
+        }
+    } catch { $details = '' }
+    if ($details) {
+        try {
+            $j = $details | ConvertFrom-Json
+            $names = @($j.PSObject.Properties.Name)
+            if ($names -contains 'error') { $code = [string]$j.error }
+            if ($names -contains 'retryAfterMs') { $retryAfterMs = $j.retryAfterMs }
+        } catch { }
+    }
+    if (-not $code -and $msg -match '(refresh-conflict|lineage-limit|lineage-required|auth-failed|invalid-enrollment-key|rate-limited)') {
+        $code = $Matches[1]
+    }
+    $unreachable = $false
+    if ($status -eq 0) {
+        if ($ex -is [System.Net.WebException] -and -not $hasResponse) { $unreachable = $true }
+        elseif ($msg -match '(?i)(could not be resolved|no such host|unable to connect|timed out|actively refused|connection was closed|connection.*reset|name or service not known|could not establish trust)') { $unreachable = $true }
+    } elseif ($status -ge 500) {
+        # Any 5xx is the service failing, not a verdict on the key or token: spend nothing.
+        $unreachable = $true
+    }
+    return [pscustomobject]@{ Status = $status; Error = $code; RetryAfterMs = $retryAfterMs; Unreachable = $unreachable; Message = $msg }
+}
+
+# ---------------------------------------------------------------------------
+# Resolve-SentinelEnrollmentKey: EXACTLY ONE of -EnrollmentKeyFile, -FromStdin or
+# -EnrollmentKey. The templates and the docs use stdin or a file, which keeps
+# the key out of process argv, `ps` output and command history — the same rule
+# sentinel-setup.sh applies to the install token. -EnrollmentKey exists for PARITY ONLY:
+# nothing this run ships or documents passes it. None, more than one, or a key
+# that is not a single word (a whole command line pasted into the field) is a usage error,
+# exit code 2. Every throw carries $_.Exception.Data['SentinelExitCode'].
+# Normalization (identical on macOS): trim whitespace/CR/LF -> strip ONE wrapping pair of
+# matching quotes -> trim again. The key itself is never echoed, logged or put in an error.
+# ---------------------------------------------------------------------------
+function Resolve-SentinelEnrollmentKey {
+    [CmdletBinding()]
+    param(
+        [string]$EnrollmentKey,
+        [string]$EnrollmentKeyFile,
+        [switch]$FromStdin
+    )
+    function New-KeyError([string]$Message) {
+        $ex = New-Object System.Exception $Message
+        $ex.Data['SentinelExitCode'] = 2
+        return $ex
+    }
+    $sources = @()
+    if (-not [string]::IsNullOrWhiteSpace($EnrollmentKey)) { $sources += 'argv' }
+    if (-not [string]::IsNullOrWhiteSpace($EnrollmentKeyFile)) { $sources += 'file' }
+    if ($FromStdin) { $sources += 'stdin' }
+    if ($sources.Count -ne 1) {
+        throw (New-KeyError "pass exactly one of -EnrollmentKeyFile, -EnrollmentKeyStdin or -EnrollmentKey (got $($sources.Count))")
+    }
+    $key = switch ($sources[0]) {
+        'argv'  { $EnrollmentKey }
+        'file'  {
+            # -LiteralPath: `[` and `*` in a path are not wildcards. A directory, a locked or
+            # access-denied file is the same usage error as a missing one (path only, never the key).
+            if (-not (Test-Path -LiteralPath $EnrollmentKeyFile -PathType Leaf)) { throw (New-KeyError "-EnrollmentKeyFile not found or not a file: $EnrollmentKeyFile") }
+            try { [System.IO.File]::ReadAllText($EnrollmentKeyFile) }
+            catch { throw (New-KeyError "-EnrollmentKeyFile could not be read: $EnrollmentKeyFile") }
+        }
+        'stdin' { [Console]::In.ReadToEnd() }
+    }
+    # A BOM-prefixed key file or piped input (Out-File / Set-Content on PS 5.1) carries a
+    # leading U+FEFF, which is not whitespace to Trim() and would fail the single-word check.
+    # Mirrored by the macOS resolver.
+    $key = [string]$key
+    if ($sources[0] -ne 'argv' -and $key.Length -gt 0 -and $key[0] -eq [char]0xFEFF) {
+        $key = $key.Substring(1)
+    }
+    # A secure Command Variable, a Set-Content key file and a piped echo all arrive with a
+    # trailing newline; a key sent with one appended is a silent 401 that reads as revoked.
+    $key = ([string]$key).Trim()
+    if ($key.Length -ge 2 -and (($key[0] -eq "'" -and $key[-1] -eq "'") -or ($key[0] -eq '"' -and $key[-1] -eq '"'))) {
+        $key = $key.Substring(1, $key.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($key) -or $key -match '[\s\p{C}]' -or $key.StartsWith('-')) {
+        throw (New-KeyError 'the enrollment key must be a single word — pass it on stdin or in a file')
+    }
+    return $key
+}
+
+# ---------------------------------------------------------------------------
+# Invoke-SentinelFleetEnroll: unattended, MACHINE-scoped enrollment (docs/domain/context-map.md § Fleet enrollment).
+#
+# Runs as NT AUTHORITY\SYSTEM from an MDM command with nobody logged in, so — unlike
+# Invoke-SentinelSetup — it touches NO user profile, NO HKCU autostart, NO tray launch
+# and NO first-decision probe. It writes one machine credential that every local user's
+# first Claude Code use copies into their own config (the shim's per-user activation).
+#
+# Machine root: [Environment]::GetFolderPath('CommonApplicationData')\RunTrust, the one root
+# the shim reads; no environment variable selects it (tests pass -MachineHome). A
+# pre-existing root that is a reparse point or is not owned by SYSTEM/Administrators is a
+# squat and is refused (exit 3) before anything is written there. The root, bin\ and logs\
+# are hardened before any network call, and device.json and managed.json right after each
+# is written; a hardening failure is exit 3, and the just-written file is deleted first.
+#
+# managed.json (Write-SentinelManagedMarker; no secret) makes the device MANAGED to the
+# shim. It is published after every successful enrollment, once device.json is published and
+# before any later step can fail, and by any run that finds a trusted device.json holding an
+# apiKey and no marker, usable or not. Nothing but an administrator removes it.
+#
+# Idempotent, because the JumpCloud template is a REPEATING command (D9):
+#   > 7 days left on device.json's token, no -Force -> 'already-enrolled'; asks the server
+#                                                      nothing, so it claims nothing about
+#                                                      a revoke
+#   <= 7 days left and not expired                  -> POST /v1/install/refresh with
+#                                                      device.json's lineageId (one 409
+#                                                      refresh-conflict retry, then one
+#                                                      adoption under machine-<guid>)
+#   anything else, previously enrolled, no -Force   -> exit 8: no key use, no credential
+#   never enrolled (no trusted managed.json and no
+#   trusted device.json apiKey), or -Force          -> POST /v1/fleet/enroll
+# Binaries are downloaded and ALL verified before the key is redeemed (a checksum failure
+# never spends a key use) and placed only after it is accepted.
+#
+# The result says only what enrollment proves: Result 'enrolled', 'refreshed' or
+# 'already-enrolled' means the credential is provisioned and the binaries placed;
+# ManagedSettings is the drop-in writer's result ('created', 'unchanged', 'merged' or
+# 'refused'). Neither says hook activation on this device was verified: nothing here can.
+#
+# Exit codes on $_.Exception.Data['SentinelExitCode']: 2 usage, 3 not elevated / unsafe
+# machine root / hardening failed, 4 download/checksum or binary placement, 5 enrollment
+# refused (the key was not accepted, 401; or the request was rate-limited, 429 - the next
+# run retries, so wait for it before rotating the key; or another HTTP refusal - the
+# message says which), 6 endpoint unreachable or a refresh race (the next run decides), 8
+# an operator must act (a previously enrolled device's machine credential is revoked,
+# expired, refused or unreadable). sentinel-install.ps1 maps a 'refused' ManagedSettings to
+# exit 7. The enrollment key and the apiKey never reach the result object, an exception
+# message or the log unredacted (Redact-Secret).
+#
+# Logging is to the machine install.log ONLY (never the console) for the whole run: the
+# MDM stores the command's stdout where tenant admins can read it. The key itself is never
+# logged, not even redacted.
+# ---------------------------------------------------------------------------
+function Invoke-SentinelFleetEnroll {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$EnrollmentKey,
+        [string]$Endpoint,
+        [string]$MachineHome,
+        [switch]$Force,
+        [AllowNull()]$IsElevated = $null
+    )
+    $prevLogFileOnly = $script:SentinelLogFileOnly
+    $script:SentinelLogFileOnly = $true
+    try {
+        Invoke-SentinelFleetEnrollCore @PSBoundParameters
+    } finally {
+        $script:SentinelLogFileOnly = $prevLogFileOnly
+    }
+}
+
+# The body of Invoke-SentinelFleetEnroll (above), which wraps it in file-only logging.
+function Invoke-SentinelFleetEnrollCore {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$EnrollmentKey,
+        [string]$Endpoint,
+        # The one machine root the shim reads (sentinel-shim.ps1 $machineHome). No environment
+        # variable selects it; tests pass -MachineHome.
+        [string]$MachineHome = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'RunTrust'),
+        [switch]$Force,
+        # Test seam. $null -> the real WindowsPrincipal probe.
+        [AllowNull()]$IsElevated = $null
+    )
+
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+
+    function New-FleetError([string]$Message, [int]$Code) {
+        $ex = New-Object System.Exception $Message
+        $ex.Data['SentinelExitCode'] = $Code
+        return $ex
+    }
+    # A field of a hashtable (Read-SentinelConfig, a mock) or a pscustomobject (a real
+    # Invoke-RestMethod response), $null when absent. StrictMode-safe.
+    function Get-Field($Object, [string]$Name) {
+        if ($null -eq $Object) { return $null }
+        if ($Object -is [System.Collections.IDictionary]) {
+            if ($Object.Contains($Name)) { return $Object[$Name] }
+            return $null
+        }
+        if (@($Object.PSObject.Properties.Name) -contains $Name) { return $Object.$Name }
+        return $null
+    }
+
+    $binDir  = Join-Path $MachineHome 'bin'
+    $logDir  = Join-Path $MachineHome 'logs'
+    $logFile = Join-Path $logDir 'install.log'
+    $devicePath = Join-Path $MachineHome 'device.json'
+    $managedPath = Join-Path $MachineHome 'managed.json'
+
+    $hookName   = 'sentinel-cc-hook-win-x64.exe'
+    $daemonName = 'sentinel-cc-daemon-win-x64.exe'
+    $statusName = 'sentinel-status-win-x64.exe'
+    $trayName   = 'sentinel-tray-win-x64.exe'
+    $daemonExe  = Join-Path $binDir $daemonName
+
+    # ----- 0. Refusals BEFORE any write -----
+    if (-not (Test-PSVersionSupported -Version $PSVersionTable.PSVersion)) {
+        throw (New-FleetError "PowerShell 5.1+ required (found $($PSVersionTable.PSVersion))." 2)
+    }
+    if ([string]::IsNullOrWhiteSpace($EnrollmentKey)) {
+        throw (New-FleetError 'no enrollment key given — pass it on stdin or in a file' 2)
+    }
+    $redKey = Redact-Secret $EnrollmentKey
+    try { $Endpoint = Test-SentinelEndpoint -Endpoint $Endpoint }
+    catch { throw (New-FleetError "the endpoint is not a usable address: $($_.Exception.Message)" 2) }
+
+    $elevated = $IsElevated
+    if ($null -eq $elevated) {
+        # Test seam, deliberately ONE-WAY: the env var can only force the RESTRICTIVE answer,
+        # so it can never let a non-elevated caller write the machine tree. There is no
+        # env var that claims elevation.
+        if ($env:RUNTRUST_TEST_FORCE_UNELEVATED -eq '1') {
+            $elevated = $false
+        } else {
+            try {
+                $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+                    [Security.Principal.WindowsBuiltInRole]::Administrator)
+            } catch { $elevated = $false }
+        }
+    }
+    if (-not $elevated) {
+        throw (New-FleetError "unattended enrollment writes $MachineHome and requires an elevated (Administrator or SYSTEM) context" 3)
+    }
+
+    # ----- 1. Machine root: refuse a squat, create fresh, harden before any network -----
+    # Nothing is logged to a file until the tree is trusted: a refused root gets no write.
+    $refusal = Get-SentinelMachinePathRefusal -Path $MachineHome
+    if ($refusal) {
+        $m = "refusing machine root ${MachineHome}: it $refusal. Remove it (or fix its owner) as an administrator and re-run."
+        Write-InstallLog -Message $m -Level ERROR
+        throw (New-FleetError $m 3)
+    }
+    if (-not (Test-Path -LiteralPath $MachineHome)) {
+        # Created WITH its protected allowlist DACL in one call: no moment where the
+        # inherited %ProgramData% ACEs would let a local user plant a file in it.
+        New-SentinelMachineDirectory -Path $MachineHome
+        $refusal = Get-SentinelMachinePathRefusal -Path $MachineHome -ReparseOnly
+        if ($refusal) {
+            $m = "refusing machine root ${MachineHome}: it $refusal."
+            Write-InstallLog -Message $m -Level ERROR
+            throw (New-FleetError $m 3)
+        }
+    }
+    if (-not (Set-RestrictiveMachineAcl -Path $MachineHome)) {
+        $m = "machine credential hardening failed for $MachineHome (needs SYSTEM or an elevated Administrator); nothing was enrolled"
+        Write-InstallLog -Message $m -Level ERROR
+        throw (New-FleetError $m 3)
+    }
+    foreach ($d in @($binDir, $logDir)) {
+        $refusal = Get-SentinelMachinePathRefusal -Path $d -ReparseOnly
+        if ($refusal) {
+            $m = "refusing machine directory ${d}: it $refusal."
+            Write-InstallLog -Message $m -Level ERROR
+            throw (New-FleetError $m 3)
+        }
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        # Re-owned and re-ACLed every run, so a pre-existing subdirectory keeps no foreign ACE.
+        if (-not (Set-RestrictiveMachineAcl -Path $d)) {
+            $m = "machine credential hardening failed for $d; nothing was enrolled"
+            Write-InstallLog -Message $m -Level ERROR
+            throw (New-FleetError $m 3)
+        }
+    }
+    Write-InstallLog -Message "Fleet preflight OK. machineHome=$MachineHome endpoint=$Endpoint" -Level INFO -LogFile $logFile
+
+    # Publishes device.json and hardens it; on a hardening failure deletes it, so no
+    # unprotected credential remains, and fails closed.
+    $publishDevice = {
+        param([hashtable]$Values)
+        Write-SentinelMachineDeviceJson -Path $devicePath -Values $Values
+        if (-not (Set-RestrictiveMachineAcl -Path $devicePath -LogFile $logFile)) {
+            Remove-Item -LiteralPath $devicePath -Force -ErrorAction SilentlyContinue
+            $m = "machine credential hardening failed for $devicePath; the file was removed"
+            Write-InstallLog -Message $m -Level ERROR -LogFile $logFile
+            throw (New-FleetError $m 3)
+        }
+    }
+
+    # Publishes managed.json and hardens it the same way; on a hardening failure deletes it
+    # and fails closed (the next run publishes it again from the trusted device.json).
+    $publishMarker = {
+        param([string]$TenantId, [string]$InstallationId)
+        Write-SentinelManagedMarker -Path $managedPath -TenantId $TenantId -InstallationId $InstallationId
+        if (-not (Set-RestrictiveMachineAcl -Path $managedPath -LogFile $logFile)) {
+            Remove-Item -LiteralPath $managedPath -Force -ErrorAction SilentlyContinue
+            $m = "machine marker hardening failed for $managedPath; the file was removed"
+            Write-InstallLog -Message $m -Level ERROR -LogFile $logFile
+            throw (New-FleetError $m 3)
+        }
+        Write-InstallLog -Message "Published managed.json (tenantId=$TenantId installationId=$InstallationId)" -Level INFO -LogFile $logFile
+    }
+
+    # ----- 2. Trust an existing device.json only when SYSTEM/Administrators own it -----
+    # A local user could have planted one (an attacker endpoint, a valid-looking JWT) before
+    # the root was hardened; it would otherwise be propagated to every user. An untrusted
+    # file is removed (the link itself, never written through — the device-identity salt
+    # fallback below would otherwise write into it) and treated as absent: a device with no
+    # trusted managed.json then enrolls afresh, and a previously enrolled one stops at the
+    # gate (exit 8).
+    if (Test-Path -LiteralPath $devicePath) {
+        if (-not (Test-SentinelTrustedOwner -Path $devicePath)) {
+            Write-InstallLog -Message "device.json at $devicePath is not owned by SYSTEM or Administrators; removing it and treating it as absent" -Level WARN -LogFile $logFile
+            Remove-Item -LiteralPath $devicePath -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $devicePath) {
+                $m = "could not remove the untrusted device.json at $devicePath"
+                Write-InstallLog -Message $m -Level ERROR -LogFile $logFile
+                throw (New-FleetError $m 3)
+            }
+        }
+    }
+
+    # ----- 2b. The managed marker: trusted, or removed; published when it is missing -----
+    # The same rule as device.json: a marker a local user owns may have been planted, so it
+    # is removed and treated as absent. A trusted device.json holding an apiKey with no
+    # marker gets one now, usable or not (its credential may be revoked or expired: the shim
+    # then denies instead of allowing), so a device enrolled before the marker shipped is
+    # managed from its next run, including a run on its way to a refusal.
+    if (Test-Path -LiteralPath $managedPath) {
+        if (-not (Test-SentinelTrustedOwner -Path $managedPath)) {
+            Write-InstallLog -Message "managed.json at $managedPath is not owned by SYSTEM or Administrators; removing it" -Level WARN -LogFile $logFile
+            Remove-Item -LiteralPath $managedPath -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $managedPath) {
+                $m = "could not remove the untrusted managed.json at $managedPath"
+                Write-InstallLog -Message $m -Level ERROR -LogFile $logFile
+                throw (New-FleetError $m 3)
+            }
+        }
+    }
+    $trustedDevice = Read-SentinelConfig -ConfigPath $devicePath
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-Field $trustedDevice 'apiKey')) -and
+        -not (Test-Path -LiteralPath $managedPath)) {
+        & $publishMarker ([string](Get-Field $trustedDevice 'tenantId')) ([string](Get-Field $trustedDevice 'installationId'))
+    }
+
+    $device = Get-SentinelDeviceId -ConfigPath $devicePath
+    $deviceId = [string]$device.DeviceId
+    $deviceHostname = [string]$device.DeviceHostname
+
+    # ----- Binaries: download + verify ALL (no key needed), then place -----
+    $names = @($hookName, $daemonName, $statusName, $trayName)
+    $staged = @{}
+    foreach ($n in $names) { $staged[$n] = (Join-Path $binDir ($n + '.download')) }
+    $checksumPath = Join-Path $binDir 'checksums.txt'
+    $allTemp = @($staged.Values) + @($checksumPath)
+
+    # Returns the verified manifest; throws 6 (unreachable) or 4 (download/checksum).
+    $stageBinaries = {
+        # Local to this block: the progress bar slows -OutFile downloads by an order of magnitude.
+        $ProgressPreference = 'SilentlyContinue'
+        # A leftover staging file (or a link planted in its place) is deleted, never written through.
+        Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+        try {
+            foreach ($n in $names) {
+                Invoke-WebRequest -Uri "$Endpoint/downloads/$n" -OutFile $staged[$n] -UseBasicParsing -TimeoutSec 300 | Out-Null
+            }
+            Invoke-WebRequest -Uri "$Endpoint/downloads/checksums.txt" -OutFile $checksumPath -UseBasicParsing -TimeoutSec 300 | Out-Null
+        } catch {
+            Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+            $f = Get-SentinelHttpFailure -ErrorRecord $_
+            if ($f.Unreachable) { throw (New-FleetError "could not reach ${Endpoint}: $($f.Message)" 6) }
+            throw (New-FleetError "download from $Endpoint/downloads/ failed: $($f.Message)" 4)
+        }
+        $verified = @{}
+        foreach ($line in (Get-Content -LiteralPath $checksumPath)) {
+            $t = $line.Trim()
+            if (-not $t) { continue }
+            $parts = $t -split '\s+', 2
+            if ($parts.Count -eq 2) { $verified[$parts[1].TrimStart('*').Trim()] = $parts[0].Trim().ToLowerInvariant() }
+        }
+        foreach ($n in $names) {
+            if (-not $verified.ContainsKey($n)) {
+                Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+                throw (New-FleetError "checksum manifest has no entry for $n; aborting before redeeming the key" 4)
+            }
+            $actual = (Get-FileHash -LiteralPath $staged[$n] -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $verified[$n]) {
+                Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+                throw (New-FleetError "checksum MISMATCH for $n; aborting before redeeming the key" 4)
+            }
+        }
+        Write-InstallLog -Message "Downloaded and verified binaries from $Endpoint/downloads/" -Level INFO -LogFile $logFile
+        return $verified
+    }
+
+    $placeBinaries = {
+        param([hashtable]$Verified)
+        foreach ($n in $names) {
+            $dest = Join-Path $binDir $n
+            try {
+                Move-Item -LiteralPath $staged[$n] -Destination $dest -Force -ErrorAction Stop
+            } catch {
+                $moveError = $_.Exception.Message
+                # A per-user daemon may be running from this bin\ (it is device.json's
+                # daemonPath). An identical, SYSTEM/Administrators-owned file in place is fine;
+                # anything else is a failure.
+                $same = $false
+                try {
+                    $same = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $Verified[$n]) -and
+                            (Test-SentinelTrustedOwner -Path $dest)
+                } catch { $same = $false }
+                Remove-Item -LiteralPath $staged[$n] -Force -ErrorAction SilentlyContinue
+                if (-not $same) {
+                    Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+                    throw (New-FleetError "could not place $n in $binDir (in use?): $moveError" 4)
+                }
+            }
+        }
+        Remove-Item -LiteralPath $checksumPath -Force -ErrorAction SilentlyContinue
+        Write-InstallLog -Message "Verified binaries placed in $binDir" -Level INFO -LogFile $logFile
+    }
+
+    # The early-return paths keep the installed binaries, so they check them first: an exe
+    # not owned by SYSTEM/Administrators (its owner could rewrite it, and every user runs
+    # it) is removed, and an exe that is MISSING is simply absent; either way the set is
+    # re-downloaded, verified and re-placed. No enrollment key is used.
+    $repairUntrustedBinaries = {
+        $missing = @($names | Where-Object { -not (Test-Path -LiteralPath (Join-Path $binDir $_)) })
+        $untrusted = @($names | Where-Object {
+            $p = Join-Path $binDir $_
+            (Test-Path -LiteralPath $p) -and -not (Test-SentinelTrustedOwner -Path $p)
+        })
+        if ($untrusted.Count -eq 0 -and $missing.Count -eq 0) { return }
+        if ($missing.Count -gt 0) {
+            Write-InstallLog -Message "machine binaries missing from ${binDir}: $($missing -join ', '); re-staging them from verified downloads" -Level WARN -LogFile $logFile
+        }
+        if ($untrusted.Count -gt 0) {
+            Write-InstallLog -Message "machine binaries not owned by SYSTEM or Administrators in ${binDir}: $($untrusted -join ', '); replacing them with verified downloads" -Level WARN -LogFile $logFile
+        }
+        foreach ($n in $untrusted) { Remove-Item -LiteralPath (Join-Path $binDir $n) -Force -ErrorAction SilentlyContinue }
+        $v = & $stageBinaries
+        & $placeBinaries $v
+    }
+
+    # The managed-settings drop-in enables the plugin for every local user without a per-user
+    # /plugin install. It is never on the critical path to the credential: the writer does
+    # not throw, and a refusal (an operator or another tool owns 50-runtrust.json)
+    # leaves the credential in place. Returns the writer's result - 'created', 'unchanged',
+    # 'merged' or 'refused' (a writer that throws counts as 'refused') - which the result
+    # object carries as ManagedSettings and the entry point maps to exit 7 when 'refused'.
+    $writeDropIn = {
+        $dropIn = $null
+        try { $dropIn = Write-ManagedSettingsDropIn -LogFile $logFile }
+        catch {
+            $dropIn = 'refused'
+            Write-InstallLog -Message "managed-settings drop-in failed: $($_.Exception.Message)" -Level WARN -LogFile $logFile
+        }
+        if (@('created', 'unchanged', 'merged') -notcontains $dropIn) { $dropIn = 'refused' }
+        if ($dropIn -eq 'refused') {
+            Write-InstallLog -Message 'the managed-settings drop-in was not written; enable the plugin per user or add the two RunTrust keys by hand.' -Level WARN -LogFile $logFile
+        }
+        return $dropIn
+    }
+
+    # ----- 3. Idempotency (D9: the MDM command repeats) -----
+    $existing = Read-SentinelConfig -ConfigPath $devicePath
+    $existingKey = [string](Get-Field $existing 'apiKey')
+    $existingTenant = [string](Get-Field $existing 'tenantId')
+    $existingInstallation = [string](Get-Field $existing 'installationId')
+    # The lineage this machine credential refreshes on: device.json's own ('machine', or
+    # 'machine-<guid>' after a lost adoption), never a literal.
+    $existingLineage = [string](Get-Field $existing 'lineageId')
+    if (-not $existingLineage) { $existingLineage = 'machine' }
+    # The machine token lives at the gateway that minted it; refresh there.
+    $existingEndpoint = $Endpoint
+    $storedEndpoint = [string](Get-Field $existing 'endpoint')
+    if ($storedEndpoint) {
+        try { $existingEndpoint = Test-SentinelEndpoint -Endpoint $storedEndpoint } catch { $existingEndpoint = $Endpoint }
+    }
+    # PREVIOUSLY ENROLLED: a trusted managed.json, or a trusted device.json holding an apiKey
+    # (both were trust-checked above; an untrusted one is gone). A device.json holding only
+    # deviceSalt is not enrollment: Get-SentinelDeviceId writes that before any key is
+    # redeemed. Deliberately not the shim's MANAGED (the marker only): the installer must not
+    # spend a key on a device that holds a credential, and the shim must not lock out a
+    # device no marker covers; the marker published above for a credential with none closes
+    # the gap.
+    $previouslyEnrolled = (Test-Path -LiteralPath $managedPath) -or (-not [string]::IsNullOrWhiteSpace($existingKey))
+    if (-not $existingInstallation) {
+        $existingInstallation = [string](Get-Field (Read-SentinelConfig -ConfigPath $managedPath) 'installationId')
+    }
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    # Test-SentinelCredentialValid answers "exp - Now > 24h". Shifting Now forward by six days
+    # turns the same decode into "more than seven days left"; shifting it back by one day
+    # turns it into "not expired" - a token with hours left still refreshes, instead of
+    # stopping at exit 8 while holding a working credential.
+    $moreThanSevenDays = Test-SentinelCredentialValid -ApiKey $existingKey -NowMs ($nowMs + (6L * 86400000L))
+    $stillValid = Test-SentinelCredentialValid -ApiKey $existingKey -NowMs ($nowMs - 86400000L)
+
+    if ($moreThanSevenDays -and -not $Force) {
+        & $repairUntrustedBinaries
+        # Asks the server nothing: a credential revoked since the last refresh is still
+        # reported 'already-enrolled' here, and this result claims nothing about a revoke.
+        Write-InstallLog -Message 'device.json holds a machine credential with more than 7 days left; nothing to do (the enrollment key was not used, and the server was not asked).' -Level INFO -LogFile $logFile
+        # Idempotent: a repeating MDM run repairs a missing 50-runtrust.json (e.g. Claude
+        # Code installed after enrollment). 'unchanged' on every later run.
+        $managedSettings = & $writeDropIn
+        return [pscustomobject]@{
+            Result = 'already-enrolled'; ManagedSettings = $managedSettings; Endpoint = $existingEndpoint; TenantId = $existingTenant
+            InstallationId = $existingInstallation; DevicePath = $devicePath; LogFile = $logFile
+        }
+    }
+
+    if ($stillValid -and -not $Force) {
+        # ----- 3b. Machine-lineage refresh (adoption on the first run, rotation after) -----
+        # One POST per attempt, at most three: the lineage, ONE retry after a 409
+        # refresh-conflict with device.json re-read, and ONE adoption under a fresh
+        # machine-<guid> lineage when that retry answers 409 again (the token is still valid,
+        # so the lineage's adoption response was lost). No response, a 5xx or a 429 is exit 6
+        # and changes nothing; a 401 on the retry or on the fresh adoption is exit 6 too, since
+        # the winning run's write may still land and the next run decides. Anything else -
+        # 401 on the first attempt, 409 lineage-limit, 400, a 200 with no token - falls to
+        # the gate below: a previously enrolled device stops at exit 8, it never re-enrolls
+        # by itself.
+        $refreshKey = $existingKey
+        $lineage = $existingLineage
+        $refreshed = $null
+        $refused = $false
+        foreach ($attempt in 1, 2, 3) {
+            try {
+                $refreshed = Invoke-RestMethod -Method Post -Uri "$existingEndpoint/v1/install/refresh" `
+                    -Body (@{ lineageId = $lineage } | ConvertTo-Json) -ContentType 'application/json' `
+                    -Headers @{ Authorization = "Bearer $refreshKey" } -TimeoutSec 30
+                break
+            } catch {
+                $f = Get-SentinelHttpFailure -ErrorRecord $_
+                if ($f.Unreachable -or $f.Status -eq 429) {
+                    throw (New-FleetError "could not complete the machine-lineage refresh at ${existingEndpoint} (HTTP $($f.Status) $($f.Error)); nothing changed, and the repeating command retries: $($f.Message)" 6)
+                }
+                if ($attempt -ge 2 -and $f.Status -eq 401) {
+                    throw (New-FleetError "the machine-lineage refresh at $existingEndpoint was refused (401) after a refresh conflict; another run may have just rotated this credential, so nothing changed and the next run decides" 6)
+                }
+                if ($attempt -eq 1 -and $f.Status -eq 409 -and $f.Error -eq 'refresh-conflict') {
+                    # Another run of the repeating command rotated the same lineage a moment ago.
+                    # Its token, if it got written, is the one to present now.
+                    Write-InstallLog -Message 'machine-lineage refresh hit 409 refresh-conflict; retrying once with device.json re-read.' -Level WARN -LogFile $logFile
+                    $current = Read-SentinelConfig -ConfigPath $devicePath
+                    $currentKey = [string](Get-Field $current 'apiKey')
+                    if ($currentKey) { $refreshKey = $currentKey }
+                    $currentLineage = [string](Get-Field $current 'lineageId')
+                    if ($currentLineage) { $lineage = $currentLineage }
+                    continue
+                }
+                if ($attempt -eq 2 -and $f.Status -eq 409 -and $f.Error -eq 'refresh-conflict') {
+                    # Still a conflict with nothing newer written: the token is valid and this
+                    # lineage's adoption response was lost. Adopt once under a fresh lineage.
+                    $lineage = 'machine-' + [guid]::NewGuid().ToString('N')
+                    Write-InstallLog -Message "machine-lineage refresh hit a second 409 refresh-conflict; adopting once under $lineage." -Level WARN -LogFile $logFile
+                    continue
+                }
+                Write-InstallLog -Message "machine-lineage refresh refused by $existingEndpoint (HTTP $($f.Status) $($f.Error))" -Level WARN -LogFile $logFile
+                $refused = $true
+                break
+            }
+        }
+        $newKey = [string](Get-Field $refreshed 'token')
+        if (-not $refused -and -not $newKey) {
+            Write-InstallLog -Message "machine-lineage refresh at $existingEndpoint returned no token" -Level WARN -LogFile $logFile
+            $refused = $true
+        }
+        if (-not $refused) {
+            & $publishDevice @{
+                apiKey      = $newKey
+                expiresAtMs = (Get-JwtExpiryMs -Token $newKey)
+                daemonPath  = $daemonExe
+                lineageId   = $lineage
+                enrollment  = 'fleet'
+            }
+            Write-InstallLog -Message "machine-lineage refreshed (lineage $lineage). apiKey=$(Redact-Secret $newKey)" -Level INFO -LogFile $logFile
+            & $repairUntrustedBinaries
+            # A device enrolled before the drop-in shipped gets it on its next refresh.
+            $managedSettings = & $writeDropIn
+            return [pscustomobject]@{
+                Result = 'refreshed'; ManagedSettings = $managedSettings; Endpoint = $existingEndpoint; TenantId = $existingTenant
+                InstallationId = $existingInstallation; DevicePath = $devicePath; LogFile = $logFile
+            }
+        }
+    }
+
+    # ----- The gate: a previously enrolled device never re-enrolls by itself -----
+    # Every path to re-enrollment converges here: an absent, corrupt or expired credential,
+    # an untrusted device.json this run removed, a refused refresh, a 200 with no token. A
+    # device that was enrolled before stops at exit 8: it spends no key use and writes no
+    # credential. The way back is an operator's explicit -Force (RUNTRUST_FORCE_REENROLL=1 in
+    # the JumpCloud template): a local act the server sees only as a valid key, which proves
+    # nothing about who authorized it and does not revoke the installation it replaces.
+    if ($previouslyEnrolled -and -not $Force) {
+        $inst = if ($existingInstallation) { $existingInstallation } else { 'unknown' }
+        $m = "this device was enrolled before (installation $inst) and its machine credential is revoked, expired, refused or unreadable; nothing was enrolled and no key use was spent. An operator must act: re-enroll it explicitly with RUNTRUST_FORCE_REENROLL=1 (installer -Force)."
+        Write-InstallLog -Message $m -Level ERROR -LogFile $logFile
+        throw (New-FleetError $m 8)
+    }
+
+    # ----- 4. Download + verify ALL before the key is redeemed -----
+    if ($Force) { Write-InstallLog -Message '-Force specified; re-enrolling regardless of the existing credential.' -Level INFO -LogFile $logFile }
+    $manifest = & $stageBinaries
+
+    # ----- 5. Enroll -----
+    Write-InstallLog -Message "Redeeming the enrollment key at $Endpoint/v1/fleet/enroll" -Level INFO -LogFile $logFile
+    $body = @{
+        enrollmentKey  = $EnrollmentKey
+        deviceId       = $deviceId
+        deviceHostname = $deviceHostname
+        platform       = 'windows'
+    }
+    if ($env:RUNTRUST_MDM_SYSTEM_ID) { $body['mdm'] = @{ vendor = 'jumpcloud'; systemId = $env:RUNTRUST_MDM_SYSTEM_ID } }
+    $enrolled = $null
+    try {
+        $enrolled = Invoke-RestMethod -Method Post -Uri "$Endpoint/v1/fleet/enroll" `
+            -Body ($body | ConvertTo-Json) -ContentType 'application/json' -TimeoutSec 30
+    } catch {
+        Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+        $f = Get-SentinelHttpFailure -ErrorRecord $_
+        if ($f.Unreachable) { throw (New-FleetError "could not reach ${Endpoint}: $($f.Message)" 6) }
+        if ($f.Status -eq 429) {
+            # The retry hint goes to the machine log only.
+            $hint = if ($null -ne $f.RetryAfterMs) { "retryAfterMs=$($f.RetryAfterMs)" } else { 'retryAfterMs=unknown' }
+            Write-InstallLog -Message "fleet enroll rate-limited by $Endpoint ($hint)" -Level WARN -LogFile $logFile -FileOnly
+            throw (New-FleetError "rate-limited by $Endpoint — the repeating command will retry (see the machine install log)" 5)
+        }
+        # The gateway answers every rejection identically (401 invalid-enrollment-key) so a
+        # caller cannot enumerate keys; say that, never the key itself.
+        if ($f.Status -eq 401) {
+            throw (New-FleetError "the enrollment key $redKey was not accepted by ${Endpoint} (unknown, expired, revoked or exhausted) — create a new key in the console" 5)
+        }
+        $detail = ("HTTP $($f.Status) $($f.Error)").TrimEnd()
+        throw (New-FleetError "fleet enrollment failed at ${Endpoint}: $detail" 5)
+    }
+    $tenantId = [string](Get-Field $enrolled 'tenantId')
+    $apiKey = [string](Get-Field $enrolled 'apiKey')
+    if (-not $apiKey -or -not $tenantId) {
+        Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
+        throw (New-FleetError 'fleet enrollment returned an incomplete response' 5)
+    }
+    $resolvedEndpoint = $Endpoint
+    $reported = [string](Get-Field $enrolled 'endpoint')
+    if ($reported) {
+        try { $resolvedEndpoint = Test-SentinelEndpoint -Endpoint $reported }
+        catch {
+            Write-InstallLog -Message "the service reports an unusable endpoint ('$reported'); binding to $Endpoint" -Level WARN -LogFile $logFile
+        }
+    }
+    $installationId = [string](Get-Field $enrolled 'installationId')
+    $expiresAtMs = Get-Field $enrolled 'expiresAtMs'
+    $expiresOk = $false
+    try { $expiresOk = ($null -ne $expiresAtMs -and [double]$expiresAtMs -gt 0) } catch { $expiresOk = $false }
+    if (-not $expiresOk) { $expiresAtMs = Get-JwtExpiryMs -Token $apiKey }
+    Write-InstallLog -Message "Enroll OK. tenantId=$tenantId installationId=$installationId apiKey=$(Redact-Secret $apiKey) endpoint=$resolvedEndpoint" -Level INFO -LogFile $logFile
+
+    # ----- 6. Place the verified binaries (always re-placed after a redeem) -----
+    # The key is already spent. A placement failure must not strand the paid-for credential:
+    # publish device.json first (the next repeating run re-stages the binaries without a key
+    # spend), then rethrow the placement error (exit 4).
+    $placeError = $null
+    try { & $placeBinaries $manifest }
+    catch { $placeError = $_.Exception }
+
+    # ----- 7. device.json (merge: an existing deviceSalt survives; atomic; hardened) -----
+    & $publishDevice @{
+        endpoint       = $resolvedEndpoint
+        tenantId       = $tenantId
+        apiKey         = $apiKey
+        expiresAtMs    = $expiresAtMs
+        installationId = $installationId
+        deviceId       = $deviceId
+        deviceHostname = $deviceHostname
+        platform       = 'windows'
+        daemonPath     = $daemonExe
+        environment    = (Get-SentinelEnvironmentLabel -Endpoint $resolvedEndpoint)
+        enrollment     = 'fleet'
+        lineageId      = 'machine'
+    }
+    Write-InstallLog -Message "Wrote device.json (tenantId=$tenantId installationId=$installationId deviceId=$deviceId)" -Level INFO -LogFile $logFile
+    # The marker follows device.json at once, before any later step can fail: from here the
+    # shim treats the device as managed (a re-enrollment republishes it with the new ids).
+    & $publishMarker $tenantId $installationId
+
+    if ($placeError) {
+        Write-InstallLog -Message "binary placement failed after the key was redeemed; device.json was published and the next run will re-stage the binaries without using a key: $($placeError.Message)" -Level WARN -LogFile $logFile
+        throw $placeError
+    }
+
+    # ----- 8. Managed-settings drop-in (a refusal keeps the credential; the entry point exits 7) -----
+    $managedSettings = & $writeDropIn
+
+    return [pscustomobject]@{
+        Result = 'enrolled'; ManagedSettings = $managedSettings; Endpoint = $resolvedEndpoint; TenantId = $tenantId
+        InstallationId = $installationId; DevicePath = $devicePath; LogFile = $logFile
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Invoke-SentinelUnattended: sentinel-install.ps1 -Unattended's body, as a function so the
+# exit mapping is testable (the script prints the lines and exits with ExitCode). Returns
+# [pscustomobject]@{ ExitCode; Stdout; Stderr } - at most one line each, never the key and
+# never the minted credential. JumpCloud stores per-device stdout where tenant admins can
+# read it, so a failure writes only one redacted stderr line.
+#   0  credential provisioned, binaries placed, managed settings written. Hook activation on
+#      the device is NOT verified, and the line says so; a run that found more than 7 days
+#      left asked the server nothing, so it claims nothing about a revoke.
+#   7  credential provisioned, managed settings NOT written ('refused', or a writer that
+#      threw). The credential stays; a later run with the drop-in writable exits 0.
+#   1 unexpected; 2-6 and 8 from Invoke-SentinelFleetEnroll's SentinelExitCode.
+# -MachineHome and -IsElevated are passed through for tests only (Invoke-SentinelFleetEnroll's
+# own parameters); the script never passes them.
+# ---------------------------------------------------------------------------
+function Invoke-SentinelUnattended {
+    [CmdletBinding()]
+    param(
+        [string]$EnrollmentKey,
+        [string]$EnrollmentKeyFile,
+        [switch]$EnrollmentKeyStdin,
+        [string]$Endpoint,
+        [switch]$Force,
+        [string]$MachineHome,
+        [AllowNull()]$IsElevated = $null
+    )
+    $keyForRedaction = $null
+    $redact = {
+        param([string]$Text)
+        if ($keyForRedaction) { $Text = $Text.Replace([string]$keyForRedaction, '[redacted]') }
+        if ($EnrollmentKey) { $Text = $Text.Replace([string]$EnrollmentKey, '[redacted]') }
+        return [regex]::Replace($Text, 'ek[-_][A-Za-z0-9_-]+', '[redacted]')
+    }
+    try {
+        $keyForRedaction = Resolve-SentinelEnrollmentKey -EnrollmentKey $EnrollmentKey `
+            -EnrollmentKeyFile $EnrollmentKeyFile -FromStdin:$EnrollmentKeyStdin
+        $enrollArgs = @{ EnrollmentKey = $keyForRedaction; Endpoint = $Endpoint; Force = $Force }
+        if ($PSBoundParameters.ContainsKey('MachineHome')) { $enrollArgs['MachineHome'] = $MachineHome }
+        if ($PSBoundParameters.ContainsKey('IsElevated')) { $enrollArgs['IsElevated'] = $IsElevated }
+        $r = Invoke-SentinelFleetEnroll @enrollArgs
+        $summary = "$($r.Result) - tenant $($r.TenantId), installation $($r.InstallationId), device credential at $($r.DevicePath)"
+        if ($r.ManagedSettings -eq 'refused') {
+            return [pscustomobject]@{
+                ExitCode = 7; Stdout = $null
+                Stderr = (& $redact "runtrust: credential provisioned ($summary) but the managed-settings drop-in was not written (exit 7); the credential stays, and a later run with the drop-in writable exits 0. Hook activation on this device was not verified.")
+            }
+        }
+        return [pscustomobject]@{
+            ExitCode = 0; Stderr = $null
+            Stdout = (& $redact "runtrust: $summary; managed settings $($r.ManagedSettings). Hook activation on this device was not verified.")
+        }
+    } catch {
+        $code = $null
+        try { $code = $_.Exception.Data['SentinelExitCode'] } catch { $code = $null }
+        $exitCode = if ($null -ne $code) { [int]$code } else { 1 }
+        $msg = [string]$_.Exception.Message
+        if ($null -eq $code) { $msg = "unexpected error ($($_.Exception.GetType().Name)): $msg" }
+        return [pscustomobject]@{
+            ExitCode = $exitCode; Stdout = $null
+            Stderr = (& $redact "runtrust: unattended enrollment failed (exit $exitCode): $msg")
+        }
+    }
+}
+
 function Invoke-SentinelSetup {
     [CmdletBinding()]
     param(
@@ -1221,13 +2382,28 @@ function Get-SentinelStatus {
     param(
         [string]$SentinelHome = (Join-Path $env:USERPROFILE '.sentinel'),
         # Test seam: override the status exe path (mirrors the shim's -HookExe).
-        [string]$StatusExe
+        [string]$StatusExe,
+        # The machine root, fixed like the shim's; tests pass a temp one.
+        [string]$MachineHome = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'RunTrust')
     )
 
     if (-not $StatusExe -or $StatusExe -eq '') {
         $StatusExe = Join-Path (Join-Path $SentinelHome 'bin') 'sentinel-status-win-x64.exe'
     }
     $statusExe = $StatusExe
+
+    # Machine-bin fallback (fleet enrollment): an MDM install places the exes under the
+    # MACHINE root, not %USERPROFILE%\.sentinel\bin, and the shim's per-user activation copies
+    # only the config. The same fixed root as the shim (sentinel-shim.ps1 $machineHome) - no
+    # environment variable selects it - and only an exe SYSTEM or Administrators own, in a
+    # root they own: this runs inside the governed session, and any local user can create a
+    # folder under C:\ProgramData. A user copy, when present, always wins.
+    if (-not (Test-Path $statusExe)) {
+        $machineStatusExe = Join-Path (Join-Path $MachineHome 'bin') (Split-Path -Leaf $statusExe)
+        if ((Test-SentinelTrustedOwner -Path $MachineHome) -and (Test-SentinelTrustedOwner -Path $machineStatusExe)) {
+            $statusExe = $machineStatusExe
+        }
+    }
 
     if (-not (Test-Path $statusExe)) {
         return [pscustomobject]@{
@@ -1260,7 +2436,9 @@ function Get-SentinelStatus {
         $ErrorActionPreference = $prevPref
     }
 
-    # Detect shim degradation from the shim NDJSON log (best-effort).
+    # Detect shim degradation from the shim NDJSON log (best-effort): a delegation failure,
+    # or a managed device's shim-activation failure - the shim denied the call because this
+    # user has no usable credential (a first-use copy or re-copy is not a failure).
     $shimDegraded = $false
     $shimLog = Join-Path (Join-Path $SentinelHome 'logs') 'sentinel-shim.ndjson'
     if (Test-Path $shimLog) {
@@ -1270,6 +2448,10 @@ function Get-SentinelStatus {
             $shimLines = Get-Content -Path $shimLog -Tail 200 -ErrorAction SilentlyContinue
             foreach ($l in $shimLines) {
                 if ($l -match 'shim-delegate-failed') { $shimDegraded = $true; break }
+                if ($l -match '"event":"shim-activation"' -and
+                    $l -notmatch '"reason":"(activated-from-machine-credential|recopied-stale-machine-credential)"') {
+                    $shimDegraded = $true; break
+                }
             }
         } catch {
             $shimDegraded = $false
