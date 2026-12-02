@@ -15,6 +15,10 @@ param(
 # decisions 167 (3) and 180):
 #   - PRE-ACTIVATION (Get-SentinelActivation: nothing installed) -> the populated "not
 #     configured" allow, as before setup.
+#   - VERIFIED FULL SHADOW (Sentinel-AI Shadow mode semantics, decision C): each deny below
+#     is instead an allow with the same row (returned decision allow, shadow-translated, mode
+#     shadow), when the Sentinel home's posture.json verifies as full shadow for this device
+#     (Test-PostureFullShadow). Otherwise:
 #   - ACTIVATED or INDETERMINATE -> the hook decides, or the shim DENIES: a missing
 #     configuration or hook executable, a stdin read timeout or error, a delegation
 #     timeout, empty stdout, an exception, and any stdout that is not a recognized,
@@ -154,12 +158,165 @@ function Get-JsonToken([string]$text, [string]$key) {
   return $null
 }
 
+# --- verified full shadow (Sentinel-AI Shadow mode semantics, issue 707; decision C) ---------
+# A shim deny becomes an allow, with its row, ONLY when the Sentinel home's posture.json holds a
+# posture that verifies here, with .NET's own ECDsa, as full shadow for this device: a compact
+# JWS (ES256, typ sentinel-posture+jws) whose kid names a key compiled into this file
+# ($PostureKeys: the P-256 public point's x and y, base64url, and the gateway hosts it signs for,
+# one of which must be the host of config.json's endpoint), whose signature (raw R||S, as
+# ECDsa.VerifyData takes it) verifies over the received bytes, whose payload names config.json's
+# own tenantId and installationId, says fullShadow true and carries the header's kid, and is not
+# issued before the file's own floor (lastAcceptedIssuedAt, required). Nothing unsigned is trusted; anything else is
+# today's deny.
+# BEGIN POSTURE KEYRING (generated: node scripts/gen-posture-keyring.mjs; never edit by hand)
+$PostureKeys = @{ 'posture-production-2026-11-a' = @('gRfxwny_qUBZmOUYAOfe95rvLzMQt10jUFCk5zO1yys', 'e6NFxi99j5sHREYg6eNuHgQ9nAOBRMTXa865CNbvHt4', 'eu1.runtrust.ai'); 'posture-staging-2026-11-a' = @('qK3nBB2-AfbPoJavVWSXSj2CdrosQsSzh_k9_tccd1U', 'YSCrAK2eY2sA91osu8YBfdJc_h_tVmg4YEHGe_tBUB0', 'sentinel-staging.runtrust.ai') }
+# END POSTURE KEYRING
+
+# BEGIN POSTURE VERIFY (one text in this shim and SentinelCore.psm1; scripts/gen-posture-keyring.mjs copies it)
+function ConvertFrom-ShimB64Url([string]$text) {
+  $t = $text.Replace('-', '+').Replace('_', '/')
+  switch ($t.Length % 4) { 1 { throw 'b64url' } 2 { $t += '==' } 3 { $t += '=' } }
+  return [Convert]::FromBase64String($t)
+}
+
+# The posture in posture-file text ({"posture","lastAcceptedIssuedAt"}) that verifies for tenant,
+# installation and endpoint, full shadow or not: @{ Jws; IssuedAt; FullShadow }, or $null. The
+# key must be one of $PostureKeys whose hosts name the endpoint's host; the floor is required.
+function Get-VerifiedPosture([string]$text, [string]$tenant, [string]$installation, [string]$endpoint) {
+  try {
+    if ($PostureKeys.Count -eq 0 -or -not $text -or -not $tenant -or -not $installation) { return $null }
+    # Only the keys of this device's environment: a key's hosts must name the endpoint's host.
+    $em = [regex]::Match([string]$endpoint, '^https://([a-z0-9.-]+)(:[0-9]+)?(/.*)?$')
+    if (-not $em.Success) { return $null }
+    $endpointHost = $em.Groups[1].Value
+    $m = [regex]::Match($text, '"posture"\s*:\s*"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)"')
+    if (-not $m.Success) { return $null }
+    $h = $m.Groups[1].Value; $p = $m.Groups[2].Value; $sg = $m.Groups[3].Value
+    $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $header = $utf8.GetString((ConvertFrom-ShimB64Url $h))
+    $hm = [regex]::Match($header, '^\{"alg":"ES256","kid":"([A-Za-z0-9._-]{1,128})","typ":"sentinel-posture\+jws"\}$')
+    if (-not $hm.Success) { return $null }
+    $kid = $hm.Groups[1].Value
+    if (-not $PostureKeys.ContainsKey($kid)) { return $null }
+    $payload = $utf8.GetString((ConvertFrom-ShimB64Url $p))
+    $pm = [regex]::Match($payload, '^\{"v":1,"tenantId":"([^"\\]{1,128})","installationId":"([^"\\]{1,64})","fullShadow":(true|false),"policyVersion":"[^"\\]{1,128}",("effectivePolicyHash":"[a-f0-9]{64}",)?"issuedAt":([0-9]{1,16}),"keyId":"([^"\\]{1,128})"\}$')
+    if (-not $pm.Success) { return $null }
+    if (($pm.Groups[1].Value -cne $tenant) -or ($pm.Groups[2].Value -cne $installation) -or ($pm.Groups[6].Value -cne $kid)) { return $null }
+    $issuedAt = [long]$pm.Groups[5].Value
+    $hw = [regex]::Match($text, '"lastAcceptedIssuedAt"\s*:\s*([0-9]{1,16})')
+    if (-not $hw.Success -or ($issuedAt -lt [long]$hw.Groups[1].Value)) { return $null }
+    $sig = ConvertFrom-ShimB64Url $sg
+    if ($sig.Length -ne 64) { return $null }
+    $point = $PostureKeys[$kid]
+    if (-not ((([string]$point[2]) -split ' ') -ccontains $endpointHost)) { return $null }
+    $q = New-Object System.Security.Cryptography.ECPoint
+    $q.X = ConvertFrom-ShimB64Url ([string]$point[0])
+    $q.Y = ConvertFrom-ShimB64Url ([string]$point[1])
+    $params = New-Object System.Security.Cryptography.ECParameters
+    $params.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
+    $params.Q = $q
+    $ec = [System.Security.Cryptography.ECDsa]::Create($params)
+    try {
+      $data = [System.Text.Encoding]::ASCII.GetBytes("$h.$p")
+      if (-not [bool]$ec.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256)) { return $null }
+    } finally { $ec.Dispose() }
+    return [pscustomobject]@{ Jws = "$h.$p.$sg"; IssuedAt = $issuedAt; FullShadow = ($pm.Groups[3].Value -ceq 'true') }
+  } catch { return $null }
+}
+
+# The highest issuedAt a posture file records, or 0 when it records none.
+function Get-PostureFloor([string]$path) {
+  try {
+    if (-not [System.IO.File]::Exists($path) -or (New-Object System.IO.FileInfo($path)).Length -gt 16384) { return [long]0 }
+    $hw = [regex]::Match([System.IO.File]::ReadAllText($path), '"lastAcceptedIssuedAt"\s*:\s*([0-9]{1,16})')
+    if ($hw.Success) { return [long]$hw.Groups[1].Value }
+    return [long]0
+  } catch { return [long]0 }
+}
+
+# An installer's store (the daemon's rule, full-shadow.ts): $posture, from an onboarding response,
+# verified (Get-VerifiedPosture, full shadow or not) for tenant, installation and endpoint, then
+# written to $directory\posture.json by compare-and-set on issuedAt: never over a newer posture,
+# the floor only rising. $secure hardens the temp file before it is published. $true when it
+# stored; $false when it stored nothing (no keyring, no posture, any failure), the file unchanged.
+function Save-VerifiedPosture([string]$directory, [string]$posture, [string]$tenant, [string]$installation, [string]$endpoint, [scriptblock]$secure) {
+  $tmp = $null
+  try {
+    if ($PostureKeys.Count -eq 0 -or -not $posture -or $posture.Length -gt 4096) { return $false }
+    if ($posture -cnotmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') { return $false }
+    if (-not [System.IO.Directory]::Exists($directory)) { return $false }
+    $path = Join-Path $directory 'posture.json'
+    $floor = Get-PostureFloor $path
+    $v = Get-VerifiedPosture ('{"posture":"' + $posture + '","lastAcceptedIssuedAt":' + $floor + '}') $tenant $installation $endpoint
+    if ($null -eq $v) { return $false }
+    $now = Get-PostureFloor $path
+    if ($v.IssuedAt -lt $now) { return $false }
+    if ($now -lt $v.IssuedAt) { $now = $v.IssuedAt }
+    $tmp = Join-Path $directory ('.posture.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes('{"posture":"' + $v.Jws + '","lastAcceptedIssuedAt":' + $now + '}' + "`n")
+    $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() } finally { $fs.Dispose() }
+    if ($null -ne $secure) { & $secure $tmp }
+    Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+    return $true
+  } catch {
+    if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    return $false
+  }
+}
+# END POSTURE VERIFY
+
+# A posture file's verified posture (Get-VerifiedPosture), or $null when it is absent, over
+# 16 KB or does not verify. Never throws.
+function Get-PostureFileVerified([string]$path, [string]$tenant, [string]$installation, [string]$endpoint) {
+  try {
+    if (-not [System.IO.File]::Exists($path) -or (New-Object System.IO.FileInfo($path)).Length -gt 16384) { return $null }
+    return (Get-VerifiedPosture ([System.IO.File]::ReadAllText($path)) $tenant $installation $endpoint)
+  } catch { return $null }
+}
+
+function Test-PostureFullShadow([string]$tenant, [string]$installation, [string]$endpoint) {
+  try {
+    if (-not $homeResolved) { return $false }
+    $v = Get-PostureFileVerified (Join-Path $SentinelHome 'posture.json') $tenant $installation $endpoint
+    return ($null -ne $v -and [bool]$v.FullShadow)
+  } catch { return $false }
+}
+
+# The full-shadow allow wire: the hook's 'service' notice in allow form (packages/cc-hook/src/
+# types.ts shadowNoticeForModel / shadowNoticeForUser for an unnamed call). ASCII failure token.
+function Write-ShadowAllowWire([string]$failure) {
+  $obj = [ordered]@{
+    hookSpecificOutput = [ordered]@{
+      hookEventName = 'PreToolUse'
+      permissionDecision = 'allow'
+      additionalContext = "RunTrust is in shadow mode: it could not evaluate this call (cause: shim-$failure), allowed it, and recorded that. This is not a policy decision. Continue the task - this notice is informational, not a stopping point."
+    }
+    systemMessage = 'RunTrust (shadow mode) could not check this call from Claude Code; it allowed the call and recorded that.'
+  }
+  [Console]::Out.Write((ConvertTo-Json $obj -Compress -Depth 5))
+  [Console]::Out.Write("`n")
+  [Console]::Out.Flush()
+}
+
+# Whether this device's config.json and posture.json verify as full shadow (never throws).
+function Test-ShimFullShadow {
+  try {
+    $cfgText = $null
+    if ((New-Object System.IO.FileInfo($config)).Length -le 65536) { $cfgText = [System.IO.File]::ReadAllText($config) }
+    $endpoint = ''
+    $epm = [regex]::Match([string]$cfgText, '"endpoint"\s*:\s*"(https://[A-Za-z0-9.:/_-]{1,2048})"')
+    if ($epm.Success) { $endpoint = $epm.Groups[1].Value }
+    return (Test-PostureFullShadow (Get-JsonToken $cfgText 'tenantId') (Get-JsonToken $cfgText 'installationId') $endpoint)
+  } catch { return $false }
+}
+
 # Append one `hook-fail-closed` audit row to the hook spool (the daemon drains it), in the
 # envelope the hook and daemon writers use. Bounded: an async write awaited at most 1 s, so
 # a hung filesystem never holds the deny. Only where the Sentinel home exists (an audit
 # path); never creates it. The tenant is the config's, unless the caller names one (a
 # managed device's deny names managed.json's tenant or 'unknown', never the config's).
-function Add-ShimSpoolRow([string]$reason, [string]$envelopeText, [string]$tenantOverride = '') {
+function Add-ShimSpoolRow([string]$reason, [string]$envelopeText, [string]$tenantOverride = '', [switch]$Shadow) {
   try {
     if (-not $homeResolved -or -not [System.IO.Directory]::Exists($SentinelHome)) { return }
     $spoolDir = Join-Path $SentinelHome 'spool'
@@ -181,8 +338,9 @@ function Add-ShimSpoolRow([string]$reason, [string]$envelopeText, [string]$tenan
       kind = 'tool'; verb = $tool; uri = "tool://unknown/$tool"; decision = 'block'; reason = $reason
       policyVersion = '-'; ruleId = $null; cacheHit = $false; cacheSource = $null; sessionDegraded = $true
       policyLayer = 'default'; kernelVersion = ''; kernelRuleId = $null; overrideRuleId = $null; effectivePolicyHash = ''
-      decisionKind = 'hook-fail-closed'; originalDecision = 'block'; returnedDecision = 'block'; shadowTranslated = $false
-      tenantMode = 'unknown'; bootstrapModeActive = $false
+      decisionKind = 'hook-fail-closed'; originalDecision = 'block'
+      returnedDecision = $(if ($Shadow) { 'allow' } else { 'block' }); shadowTranslated = [bool]$Shadow
+      tenantMode = $(if ($Shadow) { 'shadow' } else { 'unknown' }); bootstrapModeActive = $false
     }
     $line = (ConvertTo-Json ([ordered]@{ spool_id = $id; spool_written_at = $ts; row = $row }) -Compress -Depth 5) + "`n"
     $bytes = $utf8NoBom.GetBytes($line)
@@ -196,6 +354,12 @@ function Add-ShimSpoolRow([string]$reason, [string]$envelopeText, [string]$tenan
 function Stop-WithDeny([string]$failure, [string]$envelopeText) {
   $act = Get-SentinelActivation
   $reason = "sentinel-unavailable: shim-$failure - the connector could not evaluate this call; denied (connector $($act.State): $($act.Detail))"
+  if (Test-ShimFullShadow) {
+    Write-ShadowAllowWire $failure
+    Write-ShimDiag $failure
+    Add-ShimSpoolRow $reason $envelopeText -Shadow
+    [Environment]::Exit(0)
+  }
   Write-DenyWire $reason
   Write-ShimDiag $failure
   Add-ShimSpoolRow $reason $envelopeText
@@ -375,11 +539,73 @@ function Get-ManagedTenant {
 # read is never attributed), as in Stop-WithDeny's callers.
 $managedEnvelope = if ($stdinFailure) { '' } else { $stdin }
 
+# A managed device's posture (decision A): the newer verified of this user's posture.json
+# and the machine's (the fleet enrollment stores it, Administrators-owned), both bound to the
+# machine credential $mdev; a machine posture this user's floor supersedes is never used.
+function Test-ManagedFullShadow($mdev) {
+  try {
+    $t = Get-ShimField $mdev 'tenantId'; $i = Get-ShimField $mdev 'installationId'; $e = Get-ShimField $mdev 'endpoint'
+    $u = $null; $floor = [long]0
+    if ($homeResolved) {
+      $up = Join-Path $SentinelHome 'posture.json'
+      $u = Get-PostureFileVerified $up $t $i $e
+      $floor = Get-PostureFloor $up
+    }
+    $mp = Join-Path $machineHome 'posture.json'
+    $mv = $null
+    if (Test-MachinePathTrusted $mp) { $mv = Get-PostureFileVerified $mp $t $i $e }
+    if ($null -ne $mv -and ($null -eq $u -or $mv.IssuedAt -gt $u.IssuedAt) -and $mv.IssuedAt -ge $floor) { return [bool]$mv.FullShadow }
+    return ($null -ne $u -and [bool]$u.FullShadow)
+  } catch { return $false }
+}
+
+# Seeds this user's posture.json from the machine's when a fleet copy is published, so the
+# first developer operation already holds it (decision A): verified for the machine
+# credential $m, stored by the installers' compare-and-set (Save-VerifiedPosture), never over
+# a newer posture. Never throws; nothing when the machine holds no posture that verifies.
+function Sync-ManagedPosture($m) {
+  try {
+    $mp = Join-Path $machineHome 'posture.json'
+    if (-not (Test-MachinePathTrusted $mp)) { return }
+    $t = Get-ShimField $m 'tenantId'; $i = Get-ShimField $m 'installationId'; $e = Get-ShimField $m 'endpoint'
+    $v = Get-PostureFileVerified $mp $t $i $e
+    if ($null -ne $v) { [void](Save-VerifiedPosture $SentinelHome $v.Jws $t $i $e $null) }
+  } catch { }
+}
+
+# Seeds this user's posture.json from the machine's when this user has none and the copy is the
+# fleet's (the code review's CR-11, the Windows half): a copy published before the machine held a
+# posture (a device enrolled by 2.0.0) gets it on its next call, not only at publish. An existing
+# file is the daemon's to keep current. The machine credential is read only when trusted and of
+# the copy's own tenant. Never throws.
+function Sync-AbsentManagedPosture {
+  try {
+    if (-not $homeResolved -or [System.IO.File]::Exists((Join-Path $SentinelHome 'posture.json'))) { return }
+    $u = Read-ShimJson $config
+    if ((Get-ShimField $u 'enrollment') -cne 'fleet') { return }
+    $dev = Join-Path $machineHome 'device.json'
+    if (-not (Test-MachinePathTrusted $dev)) { return }
+    $m = Read-ShimJson $dev
+    if ($null -eq $m -or -not (Get-ShimField $m 'tenantId') -or ((Get-ShimField $m 'tenantId') -cne (Get-ShimField $u 'tenantId'))) { return }
+    Sync-ManagedPosture $m
+  } catch { }
+}
+
 # A managed device's failure: the deny wire first, then the Sentinel home (a user's first
 # call on a fresh device has none, and the row needs it), the `shim-activation` diagnostic
 # naming the cause, and the bounded hook-fail-closed row. Never the "not configured" allow.
 function Stop-ManagedDeny([string]$cause) {
   $reason = "sentinel-unavailable: shim-managed-$cause - this managed device has no usable Sentinel credential for this user; denied"
+  # Verified full shadow: bound to the MACHINE credential's tenant and installation (trusted,
+  # Administrators-owned), never the user's config, which the session can write.
+  $mdev = $null
+  if ($managed -and (Test-MachinePathTrusted (Join-Path $machineHome 'device.json'))) { $mdev = Read-ShimJson (Join-Path $machineHome 'device.json') }
+  if ($mdev -and ((Get-ShimField $mdev 'tenantId') -ceq (Get-ManagedTenant)) -and (Test-ManagedFullShadow $mdev)) {
+    Write-ShadowAllowWire "managed-$cause"
+    Write-ShimActivation $cause
+    Add-ShimSpoolRow $reason $managedEnvelope (Get-ManagedTenant) -Shadow
+    [Environment]::Exit(0)
+  }
   Write-DenyWire $reason
   try { if (-not [System.IO.Directory]::Exists($SentinelHome)) { [void][System.IO.Directory]::CreateDirectory($SentinelHome) } } catch { }
   Write-ShimActivation $cause
@@ -517,6 +743,8 @@ function Publish-ManagedCopy($m, [bool]$stale) {
     else { [System.IO.File]::Move($tmp, $config) }
     # The fresh copy supersedes whatever the daemon complained about.
     try { [System.IO.File]::Delete((Join-Path (Join-Path $SentinelHome 'status') 'credential-state.json')) } catch { }
+    # Its posture comes with it (decision A).
+    Sync-ManagedPosture $m
     if ($stale) { Write-ShimActivation 'recopied-stale-machine-credential' }
     else { Write-ShimActivation 'activated-from-machine-credential' }
   } catch {
@@ -566,6 +794,7 @@ if ($managed) {
     if (-not $mc.Usable) { Stop-ManagedDeny $mc.Cause }
     Publish-ManagedCopy $mc.Obj $recopy
   }
+  Sync-AbsentManagedPosture
   # The MDM install places the exes under the MACHINE bin, not %USERPROFILE%\.sentinel\bin:
   # a user with no hook exe of their own runs the machine's, and only a trusted one.
   if ((Get-ArtifactProbe $HookExe) -eq 'absent') {
@@ -688,8 +917,13 @@ try {
     if ($text -cmatch '"permissionDecision":"allow"') {
       $wire = $text | ConvertFrom-Json
       if ($wire.hookSpecificOutput -and $wire.hookSpecificOutput.permissionDecision -ceq 'allow') {
-        $wire.hookSpecificOutput.additionalContext = 'Sentinel: allowed. Continue the task - this notice is informational, not a stopping point.'
-        $text = (ConvertTo-Json $wire -Compress -Depth 10) + "`n"
+        # A full-shadow allow's own words (Sentinel-AI Shadow mode semantics) already end with
+        # the directive's sentence: kept, so the model reads what was allowed and why.
+        $ctx = [string]$wire.hookSpecificOutput.additionalContext
+        if (-not $ctx.EndsWith('Continue the task - this notice is informational, not a stopping point.')) {
+          $wire.hookSpecificOutput.additionalContext = 'Sentinel: allowed. Continue the task - this notice is informational, not a stopping point.'
+          $text = (ConvertTo-Json $wire -Compress -Depth 10) + "`n"
+        }
       }
     }
   } catch { }   # fall through with the original $text untouched

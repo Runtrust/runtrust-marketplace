@@ -43,6 +43,146 @@ json_escape() {
 # Returns empty string if the key is absent.
 json_str_field() { sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n1; }
 
+# --- the posture (Sentinel-AI Shadow mode semantics, decision A) -------------------------------
+# The exchange response's posture is verified, with the hook script's own verifier and keyring,
+# for the credential just bound (tenant, installation, endpoint) and stored as
+# ~/.sentinel/posture.json (0600) by the daemon's compare-and-set on issuedAt, so the first
+# developer operation already holds it. Nothing verifies, or the keyring is empty: nothing is
+# stored, and setup is exactly as before.
+# BEGIN POSTURE KEYRING (generated: node scripts/gen-posture-keyring.mjs; never edit by hand)
+RT_POSTURE_KEYS='posture-production-2026-11-a=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgRfxwny/qUBZmOUYAOfe95rvLzMQt10jUFCk5zO1yyt7o0XGL32PmwdERiDp424eBD2cA4FExNdrzrkI1u8e3g==@eu1.runtrust.ai posture-staging-2026-11-a=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqK3nBB2+AfbPoJavVWSXSj2CdrosQsSzh/k9/tccd1VhIKsArZ5jawD3Wiy7xgF90lz+H+1WaDhgQcZ7+0FQHQ==@sentinel-staging.runtrust.ai'
+# END POSTURE KEYRING
+RT_POSTURE_ENV=/usr/bin/env
+RT_POSTURE_OPENSSL=/usr/bin/openssl
+RT_POSTURE_OD=/usr/bin/od
+RT_POSTURE_RM=/bin/rm
+RT_POSTURE_MV=/bin/mv
+RT_POSTURE_CHMOD=/bin/chmod
+
+# BEGIN POSTURE VERIFY (one text in the hook script, the fleet wrapper and command, and the setup script; scripts/gen-posture-keyring.mjs copies it)
+# The verdict is made in memory: the key, the signature and the signing input reach openssl only
+# on inherited pipes (process substitution), never as a file another process could replace
+# between the parse and the verdict, and every tool on the way is an absolute path run with an
+# empty environment (RT_POSTURE_ENV -i: no OPENSSL_CONF, nothing of the session's).
+
+# base64url text ($1) decoded to stdout; returns 1 on an invalid length.
+rt_posture_b64d() {
+  local s="$1"
+  s="${s//-/+}"; s="${s//_//}"
+  case $(( ${#s} % 4 )) in 1) return 1 ;; 2) s="$s==" ;; 3) s="$s=" ;; esac
+  printf '%s' "$s" | "$RT_POSTURE_ENV" -i "$RT_POSTURE_OPENSSL" base64 -d -A 2>/dev/null
+}
+
+# One DER INTEGER (hex) from a 32-byte big-endian value (hex).
+rt_posture_der_int() {
+  local h="$1"
+  while [ "${#h}" -gt 2 ] && [ "${h:0:2}" = 00 ]; do h="${h:2}"; done
+  case "${h:0:1}" in [89abcdef]) h="00$h" ;; esac
+  printf '02%02x%s' "$(( ${#h} / 2 ))" "$h"
+}
+
+# 0 when the posture-file text $1 ({"posture","lastAcceptedIssuedAt"}) holds a posture that
+# verifies as full shadow for tenant $2 and installation $3 with a key of endpoint $4's
+# environment (a key's hosts name the endpoint's host), issued no earlier than the text's floor
+# and than $6 (a floor handed down, digits only: it can only raise the text's; anything else
+# refuses); 1 otherwise. With $5 = any, 0 for any posture that verifies, full shadow or not (the
+# installers' check before they store one). On 0, RT_POSTURE_JWS, RT_POSTURE_ISSUED_AT and
+# RT_POSTURE_FULL_SHADOW (true|false) hold the verified posture. Bounded: a few openssl and od
+# runs, no network, no file written.
+rt_posture_verify_text() {
+  local text="$1" tenant="$2" installation="$3" endpoint="$4" mode="${5:-}" minfloor="${6:-}" host re h p s header payload kid fs ia floor entry k rest b64 hex r q seq der fmt i out
+  RT_POSTURE_JWS=''; RT_POSTURE_ISSUED_AT=''; RT_POSTURE_FULL_SHADOW=''
+  [ -n "$RT_POSTURE_KEYS" ] && [ -n "$tenant" ] && [ -n "$installation" ] && [ "${#text}" -le 16384 ] || return 1
+  re='^https://([a-z0-9.-]+)(:[0-9]+)?(/.*)?$'
+  [[ "$endpoint" =~ $re ]] || return 1
+  host="${BASH_REMATCH[1]}"
+  [ -x "$RT_POSTURE_ENV" ] && [ -x "$RT_POSTURE_OPENSSL" ] && [ -x "$RT_POSTURE_OD" ] || return 1
+  re='"posture"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)[.]([A-Za-z0-9_-]+)[.]([A-Za-z0-9_-]+)"'
+  [[ "$text" =~ $re ]] || return 1
+  h="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[2]}"; s="${BASH_REMATCH[3]}"
+  header="$(rt_posture_b64d "$h")" || return 1
+  re='^[{]"alg":"ES256","kid":"([A-Za-z0-9._-]{1,128})","typ":"sentinel-posture[+]jws"[}]$'
+  [[ "$header" =~ $re ]] || return 1
+  kid="${BASH_REMATCH[1]}"
+  payload="$(rt_posture_b64d "$p")" || return 1
+  re='^[{]"v":1,"tenantId":"([^"\\]{1,128})","installationId":"([^"\\]{1,64})","fullShadow":(true|false),"policyVersion":"[^"\\]{1,128}",("effectivePolicyHash":"[a-f0-9]{64}",)?"issuedAt":([0-9]{1,16}),"keyId":"([^"\\]{1,128})"[}]$'
+  [[ "$payload" =~ $re ]] || return 1
+  [ "${BASH_REMATCH[1]}" = "$tenant" ] && [ "${BASH_REMATCH[2]}" = "$installation" ] && [ "${BASH_REMATCH[6]}" = "$kid" ] || return 1
+  fs="${BASH_REMATCH[3]}"; ia="${BASH_REMATCH[5]}"
+  [ "$fs" = true ] || [ "$mode" = any ] || return 1
+  re='"lastAcceptedIssuedAt"[[:space:]]*:[[:space:]]*([0-9]{1,16})'
+  [[ "$text" =~ $re ]] || return 1
+  floor="${BASH_REMATCH[1]}"
+  if [ -n "$minfloor" ]; then
+    re='^[0-9]{1,16}$'
+    [[ "$minfloor" =~ $re ]] || return 1
+    [ "$minfloor" -le "$floor" ] || floor="$minfloor"
+  fi
+  [ "$ia" -ge "$floor" ] || return 1
+  b64=''
+  for entry in $RT_POSTURE_KEYS; do
+    k="${entry%%=*}"; rest="${entry#*=}"
+    if [ "$k" = "$kid" ]; then
+      case ",${rest##*@}," in *",$host,"*) b64="${rest%@*}" ;; esac
+    fi
+  done
+  [ -n "$b64" ] || return 1
+  hex="$(rt_posture_b64d "$s" | "$RT_POSTURE_ENV" -i "$RT_POSTURE_OD" -An -v -tx1 2>/dev/null)" || return 1
+  hex="${hex//[!0-9a-f]/}"
+  [ "${#hex}" -eq 128 ] || return 1
+  r="$(rt_posture_der_int "${hex:0:64}")"; q="$(rt_posture_der_int "${hex:64:64}")"
+  seq="$r$q"; der="30$(printf '%02x' "$(( ${#seq} / 2 ))")$seq"; fmt=''
+  for (( i = 0; i < ${#der}; i += 2 )); do fmt="$fmt\\$(printf '%03o' "$(( 16#${der:i:2} ))")"; done
+  out="$(printf '%s' "$h.$p" | "$RT_POSTURE_ENV" -i "$RT_POSTURE_OPENSSL" dgst -sha256 \
+    -verify <(printf -- '-----BEGIN PUBLIC KEY-----\n%s\n%s\n-----END PUBLIC KEY-----\n' "${b64:0:64}" "${b64:64}") \
+    -signature <(printf "$fmt") 2>/dev/null)" || return 1
+  [ "$out" = 'Verified OK' ] || return 1
+  RT_POSTURE_JWS="$h.$p.$s"; RT_POSTURE_ISSUED_AT="$ia"; RT_POSTURE_FULL_SHADOW="$fs"
+  return 0
+}
+
+# rt_posture_verify_text over the posture file in the Sentinel home $1, read once into memory;
+# $2 to $6 as there.
+rt_posture_full_shadow() {
+  local text=''
+  RT_POSTURE_JWS=''; RT_POSTURE_ISSUED_AT=''; RT_POSTURE_FULL_SHADOW=''
+  [ -n "$1" ] && [ -f "$1/posture.json" ] && [ -r "$1/posture.json" ] || return 1
+  IFS= read -r -d '' -t 2 -n 16385 text < "$1/posture.json"
+  rt_posture_verify_text "$text" "$2" "$3" "$4" "${5:-}" "${6:-}"
+}
+
+# The highest issuedAt a posture file ($1) records, or 0 when it records none.
+rt_posture_floor() {
+  local text='' re='"lastAcceptedIssuedAt"[[:space:]]*:[[:space:]]*([0-9]{1,16})'
+  if [ -f "$1" ] && [ -r "$1" ]; then IFS= read -r -d '' -t 2 -n 16385 text < "$1"; fi
+  if [[ "$text" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; else printf '0'; fi
+}
+
+# An installer's store (the daemon's rule, full-shadow.ts): the posture string $2, from an
+# onboarding response, verified in memory for tenant $3, installation $4 and endpoint $5 (full
+# shadow or not) against the floor of the directory $1's posture.json, then written there, mode
+# $6 (and owner $7, when given), by compare-and-set on issuedAt: never over a newer posture, and
+# the floor only rises. 0 when it stored; 1 when it stored nothing (no keyring, no posture, any
+# failure), leaving the file as it was.
+rt_posture_store() {
+  local dir="$1" jws="$2" floor now tmp re='^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$'
+  [ -n "$RT_POSTURE_KEYS" ] && [ -n "$dir" ] && [ -d "$dir" ] || return 1
+  [ "${#jws}" -le 4096 ] && [[ "$jws" =~ $re ]] || return 1
+  floor="$(rt_posture_floor "$dir/posture.json")"
+  rt_posture_verify_text "{\"posture\":\"$jws\",\"lastAcceptedIssuedAt\":$floor}" "$3" "$4" "$5" any || return 1
+  now="$(rt_posture_floor "$dir/posture.json")"
+  [ "$RT_POSTURE_ISSUED_AT" -ge "$now" ] || return 1
+  [ "$now" -ge "$RT_POSTURE_ISSUED_AT" ] || now="$RT_POSTURE_ISSUED_AT"
+  tmp="$dir/.posture.json.$$"
+  ( umask 077 && printf '{"posture":"%s","lastAcceptedIssuedAt":%s}\n' "$RT_POSTURE_JWS" "$now" > "$tmp" ) </dev/null 2>/dev/null || return 1
+  { [ -z "${7:-}" ] || "$RT_POSTURE_CHOWN" "$7" "$tmp" </dev/null 2>/dev/null; } &&
+    "$RT_POSTURE_CHMOD" "$6" "$tmp" </dev/null 2>/dev/null &&
+    "$RT_POSTURE_MV" -f "$tmp" "$dir/posture.json" </dev/null 2>/dev/null && return 0
+  "$RT_POSTURE_RM" -f "$tmp" </dev/null 2>/dev/null
+  return 1
+}
+# END POSTURE VERIFY
+
 # sentinel_endpoint_normalize <url> — the endpoint rule (Mac connector install, decisions 14
 # and 15): an absolute http(s) URL whose host is DNS labels (letters, digits, hyphens; no
 # leading or trailing hyphen; at most 63 chars each) with an optional :port; no user info,
@@ -297,6 +437,13 @@ if [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
 
   chmod 600 "$cfg_tmp"
   mv -f "$cfg_tmp" "$home/config.json"
+
+  # The response's posture, verified for this credential, before the first developer
+  # operation (decision A). Never fatal: nothing stored is today's setup.
+  posture="$(json_str_field "$resp" posture)"
+  if [ -n "$posture" ] && rt_posture_store "$home" "$posture" "$tenant_id" "$installation_id" "$bound_endpoint" 600; then
+    echo "sentinel-setup: stored the tenant posture (full shadow: $RT_POSTURE_FULL_SHADOW) in $home/posture.json"
+  fi
 
   # Do NOT echo apiKey. Tenant + installation are safe to print for operator confirmation.
   echo "sentinel-setup: bound to tenant '$tenant_id' (installation $installation_id) at $bound_endpoint (environment $environment)"

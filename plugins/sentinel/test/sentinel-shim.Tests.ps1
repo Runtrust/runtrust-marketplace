@@ -1056,6 +1056,52 @@ Describe 'sentinel-shim managed device (fleet enrollment)' {
     } finally { Remove-Fixture @($root, $userHome, (Split-Path -Parent (Split-Path -Parent $copy))) }
   }
 
+  # The managed deny's effect under the machine's verified full-shadow posture (Sentinel-AI
+  # Shadow mode semantics; the test engineer's TE-2 (c)): a real Administrators-owned root whose
+  # posture.json verifies with a key this copy's keyring holds turns the deny into the allow with
+  # its row; the same root without it keeps the deny. sentinel-shim-full-shadow.test.ps1 runs the
+  # same scenario unelevated, with the trust rule stubbed.
+  It 'a verified full-shadow machine posture turns the managed deny into the allow with its row; without it, the deny' -Skip:$script:SkipUnelevated {
+    Assert-Elevated
+    $ec = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    $q = $ec.ExportParameters($false).Q
+    $b64 = { param([byte[]]$x) [Convert]::ToBase64String($x).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+    $h = ConvertTo-B64Url '{"alg":"ES256","kid":"posture-test","typ":"sentinel-posture+jws"}'
+    $p = ConvertTo-B64Url '{"v":1,"tenantId":"tnt-m","installationId":"ins-m","fullShadow":true,"policyVersion":"7","issuedAt":1700000000000,"keyId":"posture-test"}'
+    $sig = & $b64 ($ec.SignData([Text.Encoding]::ASCII.GetBytes("$h.$p"), [Security.Cryptography.HashAlgorithmName]::SHA256))
+    $posture = '{"posture":"' + "$h.$p.$sig" + '","lastAcceptedIssuedAt":1700000000000}'
+    $keys = "`$PostureKeys = @{ 'posture-test' = @('" + (& $b64 $q.X) + "', '" + (& $b64 $q.Y) + "', 'eu1.runtrust.ai') }"
+    foreach ($withPosture in @($true, $false)) {
+      $root = New-TrustedRoot; $userHome = New-UserHome
+      $null = Set-RootFile $root 'managed.json' $script:MarkerJson
+      $null = Set-RootFile $root 'device.json' (New-DeviceJson (New-FleetJwt 'jti-fs'))
+      if ($withPosture) { $null = Set-RootFile $root 'posture.json' $posture }
+      $copy = New-ShimCopy $root
+      $text = [IO.File]::ReadAllText($copy)
+      ([regex]::Matches($text, '(?m)^\$PostureKeys = .*$')).Count | Should -Be 1
+      [IO.File]::WriteAllText($copy, [regex]::Replace($text, '(?m)^\$PostureKeys = .*$', { param($m) $keys }), (New-Object Text.UTF8Encoding($false)))
+      try {
+        $r = Invoke-Shim $copy $userHome
+        if ($withPosture) {
+          $r.Exit | Should -Be 0
+          $r.Out | Should -Match 'permissionDecision":"allow"'
+          $r.Out | Should -Match 'RunTrust is in shadow mode'
+          $row = @(Get-SpoolRows $userHome)[-1].row
+          $row.decisionKind | Should -BeExactly 'hook-fail-closed'
+          $row.decision | Should -BeExactly 'block'
+          $row.returnedDecision | Should -BeExactly 'allow'
+          $row.shadowTranslated | Should -BeTrue
+          $row.tenantMode | Should -BeExactly 'shadow'
+          $row.tenantId | Should -BeExactly 'tnt-m'
+          $row.reason | Should -Match 'shim-managed-machine-hook-exe-missing'
+        } else {
+          Assert-ManagedDeny $r $userHome 'machine-hook-exe-missing'
+          @(Get-SpoolRows $userHome)[-1].row.returnedDecision | Should -BeExactly 'block'
+        }
+      } finally { Remove-Fixture @($root, $userHome, (Split-Path -Parent (Split-Path -Parent $copy))) }
+    }
+  }
+
   It 'denies when an untrusted machine hook exe is all there is' -Skip:$script:SkipUnelevated {
     Assert-Elevated
     $root = New-TrustedRoot; $userHome = New-UserHome

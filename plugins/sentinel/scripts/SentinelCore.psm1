@@ -24,6 +24,115 @@
 #>
 
 # ---------------------------------------------------------------------------
+# The posture (Sentinel-AI Shadow mode semantics, issue 707, decision A): each installer stores
+# the posture its onboarding response carries before it finishes, so the first developer
+# operation already holds it. Invoke-SentinelSetup stores the exchange's in the user's
+# posture.json; Invoke-SentinelFleetEnrollCore stores the enrollment's and the refresh's in
+# the machine's (Administrators-owned; the shim seeds each user's copy from it). Each verifies
+# with the PowerShell shim's own verifier and keyring (one text: the generator copies both from
+# plugins/sentinel/hooks/sentinel-shim.ps1) for the credential just bound, and stores by the
+# daemon's compare-and-set on issuedAt. Nothing verifies, or the keyring is empty: nothing is
+# stored, and the install is exactly as before.
+# ---------------------------------------------------------------------------
+# BEGIN POSTURE KEYRING (generated: node scripts/gen-posture-keyring.mjs; never edit by hand)
+$PostureKeys = @{ 'posture-production-2026-11-a' = @('gRfxwny_qUBZmOUYAOfe95rvLzMQt10jUFCk5zO1yys', 'e6NFxi99j5sHREYg6eNuHgQ9nAOBRMTXa865CNbvHt4', 'eu1.runtrust.ai'); 'posture-staging-2026-11-a' = @('qK3nBB2-AfbPoJavVWSXSj2CdrosQsSzh_k9_tccd1U', 'YSCrAK2eY2sA91osu8YBfdJc_h_tVmg4YEHGe_tBUB0', 'sentinel-staging.runtrust.ai') }
+# END POSTURE KEYRING
+
+# BEGIN POSTURE VERIFY (one text in this shim and SentinelCore.psm1; scripts/gen-posture-keyring.mjs copies it)
+function ConvertFrom-ShimB64Url([string]$text) {
+  $t = $text.Replace('-', '+').Replace('_', '/')
+  switch ($t.Length % 4) { 1 { throw 'b64url' } 2 { $t += '==' } 3 { $t += '=' } }
+  return [Convert]::FromBase64String($t)
+}
+
+# The posture in posture-file text ({"posture","lastAcceptedIssuedAt"}) that verifies for tenant,
+# installation and endpoint, full shadow or not: @{ Jws; IssuedAt; FullShadow }, or $null. The
+# key must be one of $PostureKeys whose hosts name the endpoint's host; the floor is required.
+function Get-VerifiedPosture([string]$text, [string]$tenant, [string]$installation, [string]$endpoint) {
+  try {
+    if ($PostureKeys.Count -eq 0 -or -not $text -or -not $tenant -or -not $installation) { return $null }
+    # Only the keys of this device's environment: a key's hosts must name the endpoint's host.
+    $em = [regex]::Match([string]$endpoint, '^https://([a-z0-9.-]+)(:[0-9]+)?(/.*)?$')
+    if (-not $em.Success) { return $null }
+    $endpointHost = $em.Groups[1].Value
+    $m = [regex]::Match($text, '"posture"\s*:\s*"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)"')
+    if (-not $m.Success) { return $null }
+    $h = $m.Groups[1].Value; $p = $m.Groups[2].Value; $sg = $m.Groups[3].Value
+    $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $header = $utf8.GetString((ConvertFrom-ShimB64Url $h))
+    $hm = [regex]::Match($header, '^\{"alg":"ES256","kid":"([A-Za-z0-9._-]{1,128})","typ":"sentinel-posture\+jws"\}$')
+    if (-not $hm.Success) { return $null }
+    $kid = $hm.Groups[1].Value
+    if (-not $PostureKeys.ContainsKey($kid)) { return $null }
+    $payload = $utf8.GetString((ConvertFrom-ShimB64Url $p))
+    $pm = [regex]::Match($payload, '^\{"v":1,"tenantId":"([^"\\]{1,128})","installationId":"([^"\\]{1,64})","fullShadow":(true|false),"policyVersion":"[^"\\]{1,128}",("effectivePolicyHash":"[a-f0-9]{64}",)?"issuedAt":([0-9]{1,16}),"keyId":"([^"\\]{1,128})"\}$')
+    if (-not $pm.Success) { return $null }
+    if (($pm.Groups[1].Value -cne $tenant) -or ($pm.Groups[2].Value -cne $installation) -or ($pm.Groups[6].Value -cne $kid)) { return $null }
+    $issuedAt = [long]$pm.Groups[5].Value
+    $hw = [regex]::Match($text, '"lastAcceptedIssuedAt"\s*:\s*([0-9]{1,16})')
+    if (-not $hw.Success -or ($issuedAt -lt [long]$hw.Groups[1].Value)) { return $null }
+    $sig = ConvertFrom-ShimB64Url $sg
+    if ($sig.Length -ne 64) { return $null }
+    $point = $PostureKeys[$kid]
+    if (-not ((([string]$point[2]) -split ' ') -ccontains $endpointHost)) { return $null }
+    $q = New-Object System.Security.Cryptography.ECPoint
+    $q.X = ConvertFrom-ShimB64Url ([string]$point[0])
+    $q.Y = ConvertFrom-ShimB64Url ([string]$point[1])
+    $params = New-Object System.Security.Cryptography.ECParameters
+    $params.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
+    $params.Q = $q
+    $ec = [System.Security.Cryptography.ECDsa]::Create($params)
+    try {
+      $data = [System.Text.Encoding]::ASCII.GetBytes("$h.$p")
+      if (-not [bool]$ec.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256)) { return $null }
+    } finally { $ec.Dispose() }
+    return [pscustomobject]@{ Jws = "$h.$p.$sg"; IssuedAt = $issuedAt; FullShadow = ($pm.Groups[3].Value -ceq 'true') }
+  } catch { return $null }
+}
+
+# The highest issuedAt a posture file records, or 0 when it records none.
+function Get-PostureFloor([string]$path) {
+  try {
+    if (-not [System.IO.File]::Exists($path) -or (New-Object System.IO.FileInfo($path)).Length -gt 16384) { return [long]0 }
+    $hw = [regex]::Match([System.IO.File]::ReadAllText($path), '"lastAcceptedIssuedAt"\s*:\s*([0-9]{1,16})')
+    if ($hw.Success) { return [long]$hw.Groups[1].Value }
+    return [long]0
+  } catch { return [long]0 }
+}
+
+# An installer's store (the daemon's rule, full-shadow.ts): $posture, from an onboarding response,
+# verified (Get-VerifiedPosture, full shadow or not) for tenant, installation and endpoint, then
+# written to $directory\posture.json by compare-and-set on issuedAt: never over a newer posture,
+# the floor only rising. $secure hardens the temp file before it is published. $true when it
+# stored; $false when it stored nothing (no keyring, no posture, any failure), the file unchanged.
+function Save-VerifiedPosture([string]$directory, [string]$posture, [string]$tenant, [string]$installation, [string]$endpoint, [scriptblock]$secure) {
+  $tmp = $null
+  try {
+    if ($PostureKeys.Count -eq 0 -or -not $posture -or $posture.Length -gt 4096) { return $false }
+    if ($posture -cnotmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') { return $false }
+    if (-not [System.IO.Directory]::Exists($directory)) { return $false }
+    $path = Join-Path $directory 'posture.json'
+    $floor = Get-PostureFloor $path
+    $v = Get-VerifiedPosture ('{"posture":"' + $posture + '","lastAcceptedIssuedAt":' + $floor + '}') $tenant $installation $endpoint
+    if ($null -eq $v) { return $false }
+    $now = Get-PostureFloor $path
+    if ($v.IssuedAt -lt $now) { return $false }
+    if ($now -lt $v.IssuedAt) { $now = $v.IssuedAt }
+    $tmp = Join-Path $directory ('.posture.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes('{"posture":"' + $v.Jws + '","lastAcceptedIssuedAt":' + $now + '}' + "`n")
+    $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() } finally { $fs.Dispose() }
+    if ($null -ne $secure) { & $secure $tmp }
+    Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+    return $true
+  } catch {
+    if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    return $false
+  }
+}
+# END POSTURE VERIFY
+
+# ---------------------------------------------------------------------------
 # Test-PSVersionSupported: pure, testable gate. PowerShell 5.1+ is required.
 # ---------------------------------------------------------------------------
 function Test-PSVersionSupported {
@@ -1566,6 +1675,16 @@ function Invoke-SentinelFleetEnrollCore {
     foreach ($n in $names) { $staged[$n] = (Join-Path $binDir ($n + '.download')) }
     $checksumPath = Join-Path $binDir 'checksums.txt'
     $allTemp = @($staged.Values) + @($checksumPath)
+    # The release the placed binaries belong to (Sentinel-AI Shadow mode semantics, decision C):
+    # bin\connector-release names it once a run has placed them. A set with no marker, an
+    # untrusted one, or one naming another release was placed by an earlier release, and the
+    # update path below re-downloads, verifies and places the whole set exactly as a first
+    # install does, with no key use (scripts/install/mdm/jumpcloud/enroll-macos.sh RT_RELEASE is
+    # the Mac's). It moves with the connector version (packages/cc-daemon/package.json).
+    $connectorRelease = '2.0.1'
+    $releaseMarker = Join-Path $binDir 'connector-release'
+    # This module's own file: a staged checksums.txt that lists it is the evidence of the release.
+    $modulePath = $PSCommandPath
 
     # Returns the verified manifest; throws 6 (unreachable) or 4 (download/checksum).
     $stageBinaries = {
@@ -1608,6 +1727,10 @@ function Invoke-SentinelFleetEnrollCore {
 
     $placeBinaries = {
         param([hashtable]$Verified)
+        # Binaries an earlier placement moved aside while they ran (below) go once nothing runs them.
+        Get-ChildItem -LiteralPath $binDir -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -and $_.Name -like '*.replaced' } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         foreach ($n in $names) {
             $dest = Join-Path $binDir $n
             try {
@@ -1615,15 +1738,35 @@ function Invoke-SentinelFleetEnrollCore {
             } catch {
                 $moveError = $_.Exception.Message
                 # A per-user daemon may be running from this bin\ (it is device.json's
-                # daemonPath). An identical, SYSTEM/Administrators-owned file in place is fine;
-                # anything else is a failure.
+                # daemonPath). An identical, SYSTEM/Administrators-owned file in place is fine.
                 $same = $false
                 try {
                     $same = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $Verified[$n]) -and
                             (Test-SentinelTrustedOwner -Path $dest)
                 } catch { $same = $false }
-                Remove-Item -LiteralPath $staged[$n] -Force -ErrorAction SilentlyContinue
-                if (-not $same) {
+                # Another release's file in use (the update path, decision C): a running
+                # executable cannot be replaced or deleted, but it can be renamed, so it is moved
+                # aside and the verified file placed under its name; what runs keeps running,
+                # and the next start runs the new file. Anything else is a failure.
+                $placed = $false
+                if (-not $same -and (Test-Path -LiteralPath $dest -PathType Leaf)) {
+                    $aside = Join-Path $binDir ($n + '.' + [guid]::NewGuid().ToString('N') + '.replaced')
+                    try {
+                        [System.IO.File]::Move($dest, $aside)
+                        try {
+                            Move-Item -LiteralPath $staged[$n] -Destination $dest -ErrorAction Stop
+                            $placed = $true
+                        } catch {
+                            try { [System.IO.File]::Move($aside, $dest) } catch { }
+                        }
+                        if ($placed) {
+                            Write-InstallLog -Message "$n was in use; the running copy was moved aside and the verified file placed" -Level INFO -LogFile $logFile
+                            Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue
+                        }
+                    } catch { $placed = $false }
+                }
+                if (-not $placed) { Remove-Item -LiteralPath $staged[$n] -Force -ErrorAction SilentlyContinue }
+                if (-not $same -and -not $placed) {
                     Remove-Item -LiteralPath $allTemp -Force -ErrorAction SilentlyContinue
                     throw (New-FleetError "could not place $n in $binDir (in use?): $moveError" 4)
                 }
@@ -1633,26 +1776,95 @@ function Invoke-SentinelFleetEnrollCore {
         Write-InstallLog -Message "Verified binaries placed in $binDir" -Level INFO -LogFile $logFile
     }
 
+    # Records the release of the binaries just placed: bin\connector-release, the whole
+    # document to a fresh temp file published with Move-Item, hardened like device.json. A
+    # failure is exit 4: the binaries are placed, and the next run places them again without a
+    # key use. Only with evidence that they are this module's release (the security review's note
+    # 8): the checksums.txt they were verified against ($Manifest) lists this very module, whose
+    # text names $connectorRelease. Without it (binaries of an earlier release still staged, or a
+    # mixed staging) nothing is recorded, the run's outcome is unchanged, and the next run tries
+    # again.
+    $publishRelease = {
+        param([hashtable]$Manifest)
+        $proof = $false
+        try {
+            $want = if ($null -ne $Manifest -and $Manifest.ContainsKey('SentinelCore.psm1')) { [string]$Manifest['SentinelCore.psm1'] } else { '' }
+            $got = (Get-FileHash -LiteralPath $modulePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $proof = [bool]$want -and ($got -ceq $want)
+        } catch { $proof = $false }
+        if (-not $proof) {
+            Write-InstallLog -Message "the binaries are placed, but the checksums.txt they were verified against does not list this module (release $connectorRelease), so their release is not recorded; the next run tries again" -Level WARN -LogFile $logFile
+            return
+        }
+        $tmp = Join-Path $binDir ('.connector-release.' + [guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($connectorRelease + "`n")
+            $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+            if (-not (Set-RestrictiveMachineAcl -Path $tmp -LogFile $logFile)) { throw 'hardening failed' }
+            Move-Item -LiteralPath $tmp -Destination $releaseMarker -Force -ErrorAction Stop
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw (New-FleetError "the binaries are placed, but their release could not be recorded in ${binDir}: $($_.Exception.Message); the next run places them again without using a key" 4)
+        }
+        Write-InstallLog -Message "binaries of release $connectorRelease recorded in $releaseMarker" -Level INFO -LogFile $logFile
+    }
+
+    # The release the marker names, or '' when it is absent, untrusted or unreadable.
+    $placedRelease = {
+        try {
+            if (-not (Test-Path -LiteralPath $releaseMarker -PathType Leaf)) { return '' }
+            if (-not (Test-SentinelTrustedOwner -Path $releaseMarker)) { return '' }
+            if ((Get-Item -LiteralPath $releaseMarker).Length -gt 64) { return '' }
+            return ([System.IO.File]::ReadAllText($releaseMarker)).Trim()
+        } catch { return '' }
+    }
+
     # The early-return paths keep the installed binaries, so they check them first: an exe
     # not owned by SYSTEM/Administrators (its owner could rewrite it, and every user runs
     # it) is removed, and an exe that is MISSING is simply absent; either way the set is
-    # re-downloaded, verified and re-placed. No enrollment key is used.
+    # re-downloaded, verified and re-placed. So is a set another release placed (the marker
+    # absent, untrusted or naming another release): the update path of an enrolled Windows
+    # device (decision C). No enrollment key is used.
     $repairUntrustedBinaries = {
         $missing = @($names | Where-Object { -not (Test-Path -LiteralPath (Join-Path $binDir $_)) })
         $untrusted = @($names | Where-Object {
             $p = Join-Path $binDir $_
             (Test-Path -LiteralPath $p) -and -not (Test-SentinelTrustedOwner -Path $p)
         })
-        if ($untrusted.Count -eq 0 -and $missing.Count -eq 0) { return }
+        $placed = [string](& $placedRelease)
+        $stale = ($placed -cne $connectorRelease)
+        if ($untrusted.Count -eq 0 -and $missing.Count -eq 0 -and -not $stale) { return }
         if ($missing.Count -gt 0) {
             Write-InstallLog -Message "machine binaries missing from ${binDir}: $($missing -join ', '); re-staging them from verified downloads" -Level WARN -LogFile $logFile
         }
         if ($untrusted.Count -gt 0) {
             Write-InstallLog -Message "machine binaries not owned by SYSTEM or Administrators in ${binDir}: $($untrusted -join ', '); replacing them with verified downloads" -Level WARN -LogFile $logFile
         }
+        if ($stale -and $missing.Count -eq 0 -and $untrusted.Count -eq 0) {
+            $was = if ($placed) { "release $placed" } else { 'an earlier release' }
+            Write-InstallLog -Message "machine binaries in $binDir are $was; updating them to release $connectorRelease from verified downloads" -Level INFO -LogFile $logFile
+        }
         foreach ($n in $untrusted) { Remove-Item -LiteralPath (Join-Path $binDir $n) -Force -ErrorAction SilentlyContinue }
         $v = & $stageBinaries
         & $placeBinaries $v
+        & $publishRelease $v
+    }
+
+    # Stores the posture a response carries in the machine's posture.json (decision A): verified
+    # for the credential just published, by compare-and-set on issuedAt, hardened like
+    # device.json. Never fatal: a posture that does not verify, an empty keyring or a failed
+    # write stores nothing, and the run is exactly as before.
+    $storeMachinePosture = {
+        param($Response, [string]$Tenant, [string]$Installation, [string]$BoundEndpoint)
+        $p = [string](Get-Field $Response 'posture')
+        if (-not $p) { return }
+        $secure = { param($f) if (-not (Set-RestrictiveMachineAcl -Path $f -LogFile $logFile)) { throw 'posture hardening failed' } }
+        if (Save-VerifiedPosture $MachineHome $p $Tenant $Installation $BoundEndpoint $secure) {
+            Write-InstallLog -Message "stored the tenant posture in $(Join-Path $MachineHome 'posture.json')" -Level INFO -LogFile $logFile
+        } else {
+            Write-InstallLog -Message 'the response''s posture was not stored (no key of this build verifies it for this device, or a newer one is stored); nothing changed' -Level INFO -LogFile $logFile
+        }
     }
 
     # The managed-settings drop-in enables the plugin for every local user without a per-user
@@ -1789,6 +2001,7 @@ function Invoke-SentinelFleetEnrollCore {
                 enrollment  = 'fleet'
             }
             Write-InstallLog -Message "machine-lineage refreshed (lineage $lineage). apiKey=$(Redact-Secret $newKey)" -Level INFO -LogFile $logFile
+            & $storeMachinePosture $refreshed $existingTenant $existingInstallation $existingEndpoint
             & $repairUntrustedBinaries
             # A device enrolled before the drop-in shipped gets it on its next refresh.
             $managedSettings = & $writeDropIn
@@ -1896,11 +2109,13 @@ function Invoke-SentinelFleetEnrollCore {
     # The marker follows device.json at once, before any later step can fail: from here the
     # shim treats the device as managed (a re-enrollment republishes it with the new ids).
     & $publishMarker $tenantId $installationId
+    & $storeMachinePosture $enrolled $tenantId $installationId $resolvedEndpoint
 
     if ($placeError) {
         Write-InstallLog -Message "binary placement failed after the key was redeemed; device.json was published and the next run will re-stage the binaries without using a key: $($placeError.Message)" -Level WARN -LogFile $logFile
         throw $placeError
     }
+    & $publishRelease $manifest
 
     # ----- 8. Managed-settings drop-in (a refusal keeps the credential; the entry point exits 7) -----
     $managedSettings = & $writeDropIn
@@ -2037,6 +2252,7 @@ function Invoke-SentinelSetup {
         $existingApiKey = if ($existingConfig.ContainsKey('apiKey')) { [string]$existingConfig['apiKey'] } else { $null }
         $credentialLive = Test-SentinelCredentialValid -ApiKey $existingApiKey
         $skipExchange = ($credentialLive -and -not $Force)
+        $exchangedPosture = ''
 
         if ($skipExchange) {
             Write-InstallLog -Message "Existing credential is live (exp > now+24h, claims present); skipping exchange (pass -Force to re-exchange)." -Level INFO -LogFile $logFile
@@ -2115,6 +2331,11 @@ function Invoke-SentinelSetup {
             $apiKey   = [string]$exchanged.apiKey
             $installationId = if ($exchanged.PSObject.Properties.Name -contains 'installationId' -and $exchanged.installationId) { [string]$exchanged.installationId } else { '' }
             $expiresAtMs = $exchanged.expiresAtMs
+            if ($exchanged -is [System.Collections.IDictionary]) {
+                if ($exchanged.Contains('posture') -and $exchanged['posture']) { $exchangedPosture = [string]$exchanged['posture'] }
+            } elseif (($exchanged.PSObject.Properties.Name -contains 'posture') -and $exchanged.posture) {
+                $exchangedPosture = [string]$exchanged.posture
+            }
             $redKey = Redact-Secret $apiKey
             Write-InstallLog -Message "Exchange OK. tenantId=$tenantId apiKey=$redKey endpoint=$resolvedEndpoint expiresAtMs=$expiresAtMs installationId=$installationId" -Level INFO -LogFile $logFile
         }
@@ -2209,6 +2430,16 @@ function Invoke-SentinelSetup {
         [void](Save-SentinelConfig -ConfigPath $configPath -Values $configValues)
         Set-RestrictiveAcl -Path $configPath -LogFile $logFile
         Write-InstallLog -Message "Wrote config.json (apiKey=$redKey tenantId=$tenantId installationId=$installationId deviceId=$deviceId)" -Level INFO -LogFile $logFile
+
+        # ----- 4b. The posture (decision A): the exchange's, verified for this credential -----
+        # Never fatal: nothing stored is today's setup.
+        if ($exchangedPosture) {
+            if (Save-VerifiedPosture $SentinelHome $exchangedPosture $tenantId $installationId $resolvedEndpoint { param($f) Set-RestrictiveAcl -Path $f -LogFile $logFile }) {
+                Write-InstallLog -Message "Stored the tenant posture in $(Join-Path $SentinelHome 'posture.json')" -Level INFO -LogFile $logFile
+            } else {
+                Write-InstallLog -Message 'The exchange response''s posture was not stored (no key of this build verifies it for this device, or a newer one is stored); nothing changed' -Level INFO -LogFile $logFile
+            }
+        }
 
         # ----- 5. Wire cc-hook into Claude Code -----------------------------
         # OMITTED in Invoke-SentinelSetup. The settings.json path is returned so
